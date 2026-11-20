@@ -8,8 +8,8 @@ public struct Entry: Codable, Equatable {
     public var cleaned: String?
     public var seconds: Double
     public var app: String
-    public var inserted: Bool
-    public init(date: Date = Date(), raw: String, cleaned: String? = nil, seconds: Double, app: String, inserted: Bool) {
+    public var inserted: Bool?
+    public init(date: Date = Date(), raw: String, cleaned: String? = nil, seconds: Double, app: String, inserted: Bool?) {
         self.date = date; self.raw = raw; self.cleaned = cleaned; self.seconds = seconds; self.app = app; self.inserted = inserted
     }
     /// What went into the app: the cleaned text when there is one, else the raw.

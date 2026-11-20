@@ -14,8 +14,10 @@ public enum Silence {
     public static let quietPeak: Float = 0.08
 
     public static func clean(_ text: String, peak: Float) -> String {
-        // Sound labels in stars, brackets or parentheses never hold your words.
-        var out = text.replacingOccurrences(of: #"\*[^*]{1,40}\*|\[[^\]]{1,40}\]|\([^)]{1,40}\)"#, with: " ", options: .regularExpression)
+        // Only documented noise descriptions are removable. Bracketed speech and numbers are meaningful.
+        let label = #"(?:music|upbeat music|background music|loud sound|applause|laughter|silence|inaudible|cough(?:ing)?|sigh(?:s|ing)?|noise|background noise)"#
+        let pattern = #"(?i)(?:\*\s*"# + label + #"\s*\*|\[\s*"# + label + #"\s*\]|\(\s*"# + label + #"\s*\))"#
+        var out = text.replacingOccurrences(of: pattern, with: " ", options: .regularExpression)
         out = out.replacingOccurrences(of: #"\s{2,}"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespaces)
         if out.allSatisfy({ $0.isPunctuation || $0.isWhitespace }) { return "" }
         let bare = out.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))

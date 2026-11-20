@@ -230,10 +230,12 @@ enum Insert {
     /// arrived (two reads show the box as it was) runs once more where the cursor now is. Selected words are never
     /// replaced: the cursor goes to the end of the selection first, and the words go in after it.
     private(set) static var finishVerified = false
+    private(set) static var finishUncertain = false
 
     @MainActor static func finishingText(_ words: String, joining: Int? = nil,
                                          while still: @escaping () -> Bool, retried: Bool = false) async -> Bool {
         finishVerified = false
+        finishUncertain = false
         finishLeftNothing = false
         guard still(), canTypeAtFocus, let (element, pid) = focusedElement() else {
             finishLeftNothing = true
@@ -283,6 +285,7 @@ enum Insert {
         guard let before, let found = range else {
             Log.note("finish typing: the box can't be read, typing without a confirming read")
             let ok = await text(words, joining: joining, while: guarded)
+            finishUncertain = unconfirmed || (!ok && typedSome)
             if !ok { finishLeftNothing = !typedSome }
             return ok
         }
@@ -295,20 +298,32 @@ enum Insert {
             range = FinishInBox.caretPastSelection(found)
             Log.note("finish typing: text was selected, the words go in after the selection")
         }
-        let finishingContext = pasteContext(element)
         let ok = await text(words, joining: joining, confirmed: true, while: guarded)
         if ok { finishVerified = true; return true }
+        finishUncertain = observedInsertion || typedSome || unconfirmed
         let first = value(element)
         // Your key or click stops the confirming wait, not the typing already sent. One read of the same box
         // showing exactly the text being made counts as landed.
-        if let edit = pendingEdit, CFEqual(edit.element, element),
-           FinishInBox.landedOnRead(expected: edit.expected, actual: first) {
+        func confirmRead(_ actual: String?) -> Bool {
+            guard let edit = pendingEdit, CFEqual(edit.element, element), sameTarget(),
+                  FinishInBox.landedOnRead(expected: edit.expected, actual: actual) else { return false }
             unconfirmed = false
-            lastEdit = (edit.element, edit.before, edit.range, edit.inserted)
-            dictation = joining; remember(edit.inserted, in: element, context: finishingContext, before: edit.before, range: edit.range); dictation = nil
-            Log.note("finish typing: exact box read after the wait stopped")
+            finishUncertain = false
             finishVerified = true
+            lastEdit = (edit.element, edit.before, edit.range, edit.inserted)
+            dictation = joining
+            remember(edit.inserted, in: element, context: context, before: edit.before, range: edit.range)
+            dictation = nil
+            Log.note("finish typing: confirmed on a later read")
             return true
+        }
+        if confirmRead(first) { return true }
+        if finishUncertain, sameTarget() {
+            // Some editors apply the posted keys in batches. Read once more before classifying or retrying.
+            try? await Task.sleep(for: .milliseconds(150))
+            let later = value(element)
+            if confirmRead(later) { return true }
+            if let later, !FinishInBox.exact(before, later) { observedInsertion = true }
         }
         let pasteable = !observedInsertion && sameTarget() && quiet()
             && FinishInBox.mayPaste(before: before, first: first, settled: first, range: range,
@@ -321,8 +336,10 @@ enum Insert {
         // Nothing has arrived so far. A second read after the box settles decides.
         try? await Task.sleep(for: .milliseconds(Int(FinishInBox.mouseSettle * 1000)))
         let settled = value(element)
+        if confirmRead(settled) { return true }
         guard !Task.isCancelled, !observedInsertion, settled.map({ FinishInBox.exact(before, $0) }) == true else { return false }
         finishLeftNothing = true
+        finishUncertain = false
         if pasteable, sameTarget(), quiet(),
            FinishInBox.mayPaste(before: before, first: first, settled: settled, range: range,
                                 currentRange: selectedRange(element), sameTarget: true) {
@@ -332,6 +349,7 @@ enum Insert {
             // A paste that went out and wasn't confirmed may still arrive: the box has to be checked.
             finishLeftNothing = !result.posted
             finishVerified = result.landed
+            finishUncertain = result.posted && !result.landed
             return result.landed
         }
         // Your click or key stopped it, or the cursor moved, before any word arrived: once more where the cursor is.

@@ -150,11 +150,13 @@ final class SettingsModel: ObservableObject {
 }
 
 @MainActor
-final class SettingsWindow {
+final class SettingsWindow: NSObject, NSWindowDelegate {
     static var requestedSection: String?
     private var window: NSWindow?
     let model: SettingsModel
     init(model: SettingsModel) { self.model = model }
+
+    func windowWillClose(_ notification: Notification) { model.stopListening() }
 
     func show() {
         let requested = Self.requestedSection
@@ -165,7 +167,7 @@ final class SettingsWindow {
             w.title = "Redpen Voice"
             w.contentView = NSHostingView(rootView: SettingsView(model: model, initialSection: requested ?? "General").buttonBorderShape(.roundedRectangle(radius: 4)))
             w.contentMinSize = NSSize(width: 820, height: 500)
-            w.center(); w.isReleasedWhenClosed = false
+            w.center(); w.isReleasedWhenClosed = false; w.delegate = self
             window = w
             model.close = { [weak w] in w?.close() }
         }

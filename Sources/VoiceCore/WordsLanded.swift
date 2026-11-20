@@ -156,12 +156,13 @@ public enum WordsLanded {
             if m.hasPrefix("dictation "), let (words, inserted) = dictationLine(m) {
                 if let why = lost { r.dictations.append(.init(at: at, outcome: .lost, why: why)) }
                 else if words == 0 {}  // an empty press: no words to land
-                else if waits, !inserted {
+                else if inserted == nil { r.dictations.append(.init(at: at, outcome: .kept, why: "delivery unconfirmed")) }
+                else if waits, inserted == false {
                     settle("no text box, still waiting")
                     r.dictations.append(.init(at: at, outcome: .kept, why: "no text box, still waiting"))
                     waiting = r.dictations.count - 1
-                } else if inserted, !unseen { r.dictations.append(.init(at: at, outcome: .landed, why: nil)) }
-                else if inserted { r.dictations.append(.init(at: at, outcome: .kept, why: "typing not seen")) }
+                } else if inserted == true, !unseen { r.dictations.append(.init(at: at, outcome: .landed, why: nil)) }
+                else if inserted == true { r.dictations.append(.init(at: at, outcome: .kept, why: "typing not seen")) }
                 else { r.dictations.append(.init(at: at, outcome: .kept, why: kept ?? "not typed")) }
                 lost = nil; kept = nil; unseen = false; waits = false
                 continue
@@ -238,9 +239,9 @@ public enum WordsLanded {
     }
 
     /// "dictation 2s, 7 words, ..., inserted true": the word count and whether it went in.
-    public static func dictationLine(_ m: Substring) -> (words: Int, inserted: Bool)? {
-        let inserted: Bool
-        if m.hasSuffix(", inserted true") { inserted = true } else if m.hasSuffix(", inserted false") { inserted = false } else { return nil }
+    public static func dictationLine(_ m: Substring) -> (words: Int, inserted: Bool?)? {
+        let inserted: Bool?
+        if m.hasSuffix(", inserted true") { inserted = true } else if m.hasSuffix(", inserted false") { inserted = false } else if m.hasSuffix(", inserted uncertain") { inserted = nil } else { return nil }
         let parts = m.split(separator: ",", maxSplits: 2)
         guard parts.count >= 2 else { return nil }
         let w = parts[1].trimmingCharacters(in: .whitespaces)

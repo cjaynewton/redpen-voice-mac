@@ -264,5 +264,5 @@ func landingReplayChecks(_ check: (String, Bool) -> Void) {
     check("rule.notLanded.noBoxWaits", out(focus: .notText) == .waitForClick && out(focus: .unknown) == .waitForClick)
     check("rule.notLanded.partArrivedChecksTheBox", out(nothing: false, focus: .notText) == .checkTheBox && out(nothing: false) == .checkTheBox)
     check("rule.notLanded.textBoxTriedChecksTheBox", out() == .checkTheBox)
-    check("rule.checkNoteFitsTheBar", WordsLand.checkNote.count <= 48 && WordsLand.checkNote.contains("⌃⌥V"))
+    check("rule.checkNoteFitsTheBar", WordsLand.checkNote.count <= 48 && !WordsLand.checkNote.contains("⌃⌥V"))
 }

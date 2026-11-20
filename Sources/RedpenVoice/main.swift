@@ -1137,7 +1137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Whisper writes each stretch at a pause while you talk, so only the last few seconds are left at the end.
         liveTyping = LiveTyping()
         // Words on the bar, nothing typed until the end (D-972), decided once per dictation.
-        onBar = config.whileTalking == .bar; barWords = BarWords(); barText = ""
+        onBar = config.whileTalking == .bar || (config.mode == "rewrite" && s.drafter != nil); barWords = BarWords(); barText = ""
         // A dictation still finishing keeps its drafts as typed: the new one's words come after them.
         interruptedDrafting = finishingDrafting.map { ($0, $0.checksStopped, $0.draftsStopped) }
         finishingDrafting?.checksStopped = true; finishingDrafting?.draftsStopped = true
@@ -2956,7 +2956,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let ok = await Insert.finishingText(words, joining: appended ? gen : nil, while: mine)
         guard session == nil, delivery == gen else { return }
-        if ok, Insert.unconfirmed { keepForPaste("Didn't see it land. Press ⌃⌥V to paste it") }
+        if ok, Insert.unconfirmed { keepForPaste(WordsLand.checkNote) }
         else if ok { hud.flash("Pasted", ok: true) }
         else {
             switch WordsLand.notLanded(cancelled: false, newer: false, sendSeen: early?.box?.sent == true,
@@ -3241,6 +3241,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     var newer = self.delivery != gen || self.enterRevision != endingEnterRevision
                     var inserted = false
                     var deliveryVerified = true
+                    var deliveryUncertain = false
                     // Where the words go is decided now, at the end (D-965): the box the cursor is in, whichever app.
                     // `whole`: the whole checked dictation goes there; `takeBack` then takes this dictation's typed words
                     // back out of the box you started in, once the words are in or waiting.
@@ -3392,6 +3393,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             else {
                                 inserted = await Insert.finishingText(rest, joining: appended ? gen : nil, while: typing)
                                 deliveryVerified = Insert.finishVerified
+                                deliveryUncertain = !deliveryVerified && Insert.finishUncertain
                             }
                             newer = self.delivery != gen || self.enterRevision != endingEnterRevision
                             // The words were seen where you are: only now do the typed words leave the first box.
@@ -3400,7 +3402,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             if inserted, !newer, draftHandled == false, !s.hadMedia { self.pointOutWords(text, audio: s.recorded, gen: gen) }
                             if inserted {
                                 if newer {}
-                                else if Insert.unconfirmed { self.keepForPaste("Didn't see it land. Press ⌃⌥V to paste it") }
+                                else if Insert.unconfirmed { self.keepForPaste(WordsLand.checkNote) }
                                 else if earlyWordsStayed { self.hud.flash(DictationEnding.earlyWordsNote, for: 3.5) }
                                 else if handsFree { self.hud.flash("Hands-free done", ok: true) } else { self.hud.hide() }
                             } else if long {
@@ -3434,7 +3436,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                     // A press that caught no words (a stray tap, a shortcut) leaves no history entry: 163 of 553 were empty.
                     if !text.isEmpty {
-                        let entry = Entry(raw: raw, cleaned: cleaned, seconds: seconds, app: app, inserted: inserted)
+                        let entry = Entry(raw: raw, cleaned: cleaned, seconds: seconds, app: app, inserted: deliveryUncertain ? nil : inserted)
                         self.lastSaid = entry
                         // How long it's kept is your choice (D-825): nothing at all, the last week, or the newest 2,000.
                         // The day's numbers are counted whatever is kept (D-837).
@@ -3447,7 +3449,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.writing -= 1
                     self.refreshEnterArm()
                     self.resumeMedia()
-                    Log.note("dictation \(Log.int(seconds))s, \(raw.split(separator: " ").count) words, write \(Log.ms(Date().timeIntervalSince(t0)))ms, engine \(engineMs)ms, key up to done \(Log.ms(Date().timeIntervalSince(releasedAt)))ms, into \(app), inserted \(inserted)")
+                    Log.note("dictation \(Log.int(seconds))s, \(raw.split(separator: " ").count) words, write \(Log.ms(Date().timeIntervalSince(t0)))ms, engine \(engineMs)ms, key up to done \(Log.ms(Date().timeIntervalSince(releasedAt)))ms, into \(app), inserted \(deliveryUncertain ? "uncertain" : String(inserted))")
                     self.refreshMenu()
                     if !newer, !text.isEmpty, !s.endingLost { self.scheduleWordSuggestion(gen: gen) }
                     if self.quitting, self.writing == 0, self.session == nil, self.pendingStart == nil { NSApp.reply(toApplicationShouldTerminate: true) }
@@ -3720,7 +3722,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSWorkspace.shared.open(out)
                 Log.note("file transcribed: \(text.split(separator: " ").count) words")
             } catch {
-                self.hud.flash("Could not read that file", for: 2.5)
+                self.hud.flash((error as? Transcriber.FileTranscriptionError)?.localizedDescription ?? "Could not read that file", for: 3)
                 Log.note("file transcribe failed: \(error.localizedDescription)")
             }
         }
@@ -4148,26 +4150,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: Test recording
 
     private var testFile: AVAudioFile?
-    private var testFrames: AVAudioFrameCount = 0
     private var testStop: DispatchWorkItem?
 
     /// Records up to ten minutes from the same mic, same channel choice, to a file on the Desktop, for scoring the
     /// engines against each other on real talking. Stops itself at ten minutes or from the menu.
     @objc private func toggleTestRecording() {
         if testFile != nil { endTestRecording(); return }
+        guard pendingStart == nil, session == nil, writing == 0 else {
+            hud.flash("Finish the dictation before recording a test.")
+            return
+        }
         if meeting != nil { hud.flash("Meeting notes are on"); return }
         guard let format = engine.audioFormat, !recorder.inputName.isEmpty else { hud.flash("Mic not ready"); return }
         let stamp = { let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd-HHmm"; return f.string(from: Date()) }()
         let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop/redpen-voice-test-\(stamp).wav")
         do { testFile = try AVAudioFile(forWriting: url, settings: format.settings, commonFormat: format.commonFormat, interleaved: format.isInterleaved) }
         catch { Log.note("test: cannot create file \(error.localizedDescription)"); hud.flash("Could not create the file"); return }
-        testFrames = 0
+        guard let file = testFile else { return }
         recorder.begin(onBuffer: { [weak self] buf in
-            guard let self, let f = self.testFile else { return }
-            try? f.write(from: buf)
-            self.testFrames += buf.frameLength
-            let secs = Int(Double(self.testFrames) / format.sampleRate)
-            if secs % 5 == 0 { DispatchQueue.main.async { self.hud.show("Test \(secs / 60):\(String(format: "%02d", secs % 60))", level: true) } }
+            try? file.write(from: buf)
+            let secs = Int(Double(file.framePosition) / format.sampleRate)
+            if secs % 5 == 0 {
+                DispatchQueue.main.async {
+                    guard let self, self.testFile === file else { return }
+                    self.hud.show("Test \(secs / 60):\(String(format: "%02d", secs % 60))", level: true)
+                }
+            }
         }, onLevel: { [weak self] v in DispatchQueue.main.async { self?.hud.level(v) } })
         hud.show("Test 0:00", level: true)
         let w = DispatchWorkItem { [weak self] in self?.endTestRecording() }
@@ -4180,7 +4188,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func endTestRecording() {
         testStop?.cancel()
         recorder.end()
-        let secs = Int(Double(testFrames) / (engine.audioFormat?.sampleRate ?? 16000))
+        let secs = testFile.map { Int(Double($0.framePosition) / $0.processingFormat.sampleRate) } ?? 0
         let name = testFile?.url.lastPathComponent ?? ""
         testFile = nil
         hud.flash("Saved \(secs / 60):\(String(format: "%02d", secs % 60)) to the Desktop", ok: true, for: 3)
@@ -4264,7 +4272,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 Self.applyAppearance(c)
                 if micChanged { self.recorder.deviceUID = c.inputDevice; self.warmMic() }
                 self.keys.keys = HoldKey.keys(for: c.talkKeyChoice); self.enterTap.setTalkKeys(self.keys.keys.map(\.code)); self.keys.doubleTap = c.doubleTap ?? true
-                if engineChanged { Task { await self.engine.prepare(c) } }
+                if engineChanged { self.engine.startPreparation(c) }
                 self.updateSwapKey()
                 self.refreshMenu()
             }

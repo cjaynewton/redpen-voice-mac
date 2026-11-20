@@ -24,7 +24,8 @@ final class Transcriber {
     private var live: StreamingUnifiedAsrManager?
     private var liveGate = Gate()
     /// Which preparation is current: a download still running for an engine you've since left can't change the state.
-    private var generation = 0
+    @MainActor private var generation = 0
+    @MainActor private var selectedEngine = ""
     static let liveMarker = Config.dir.appendingPathComponent("instant-ready")
     static var liveOnDisk: Bool { FileManager.default.fileExists(atPath: liveMarker.path) }
 
@@ -108,50 +109,71 @@ final class Transcriber {
     }
 
     /// Finds the language model, downloads it the first time, and remembers the audio format it wants.
-    func prepare(_ config: Config) async {
+    @MainActor func prepare(_ config: Config) async {
+        await startPreparation(config).value
+    }
+
+    /// Invalidate the old load synchronously with the Settings selection.
+    @MainActor @discardableResult func startPreparation(_ config: Config) -> Task<Void, Never> {
         generation += 1
+        let mine = generation
+        selectedEngine = config.engine
+        format = nil
         set(.checking)
+        return Task { await load(config, mine: mine) }
+    }
+
+    @MainActor private func load(_ config: Config, mine: Int) async {
+        guard generation == mine else { return }
         if config.engine == "whisper" {
-            await prepareWhisper()
+            await prepareWhisper(mine: mine)
+            guard generation == mine else { return }
             if config.draftMode == true || config.riskMarks == true || config.fasterFinish != false { await loadDraftEngine() }
             return
         }
-        if config.engine == "parakeet" { await prepareParakeet(); return }
-        if config.engine == "live" { await prepareLive(); return }
+        if config.engine == "parakeet" { await prepareParakeet(mine: mine); return }
+        if config.engine == "live" { await prepareLive(mine: mine); return }
         let wanted = Locale(identifier: config.locale)
         let supported = await DictationTranscriber.supportedLocale(equivalentTo: wanted)
+        guard generation == mine else { return }
         guard let supported else { set(.unsupported); Log.note("engine: locale \(config.locale) unsupported"); return }
         locale = supported
         let m = module(config)
         do {
             let status = await AssetInventory.status(forModules: [m])
+            guard generation == mine else { return }
             Log.note("engine: asset status \(status)")
             if status == .unsupported { set(.unsupported); return }
             if status != .installed {
                 _ = try await AssetInventory.reserve(locale: locale)
                 if let req = try await AssetInventory.assetInstallationRequest(supporting: [m]) {
+                    guard generation == mine else { return }
                     set(.downloading(0))
                     let watch = Task { [weak self] in
                         while !Task.isCancelled {
-                            self?.set(.downloading(Int(req.progress.fractionCompleted * 100)))
+                            guard let self, self.generation == mine else { return }
+                            self.set(.downloading(Int(req.progress.fractionCompleted * 100)))
                             try? await Task.sleep(for: .seconds(1))
                         }
                     }
+                    defer { watch.cancel() }
                     try await req.downloadAndInstall()
-                    watch.cancel()
                 }
             }
-            format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [m])
+            let preparedFormat = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [m])
+            guard generation == mine else { return }
+            format = preparedFormat
             guard format != nil else { set(.failed("no audio format")); return }
             set(.ready)
             Log.note("engine: ready, \(locale.identifier), \(format!.sampleRate) Hz")
         } catch {
+            guard generation == mine else { return }
             set(.failed(error.localizedDescription)); Log.note("engine: failed \(error.localizedDescription)")
         }
     }
 
     /// Downloads Parakeet the first time (about 600 MB), then loads it. Later launches load it from disk.
-    private func prepareParakeet() async {
+    @MainActor private func prepareParakeet(mine: Int) async {
         do {
             if parakeet == nil {
                 if !Self.parakeetOnDisk { set(.downloading(0)) }
@@ -159,6 +181,7 @@ final class Transcriber {
                 let models = try await AsrModels.downloadAndLoad(version: .v2)
                 let m = AsrManager(config: .default)
                 try await m.loadModels(models)
+                guard generation == mine else { return }
                 parakeet = m
                 FileManager.default.createFile(atPath: Self.parakeetMarker.path, contents: nil)
                 Log.note("engine: parakeet loaded in \(Log.int(Date().timeIntervalSince(t)))s")
@@ -167,13 +190,14 @@ final class Transcriber {
             set(.ready)
             Log.note("engine: ready, parakeet")
         } catch {
+            guard generation == mine else { return }
             set(.failed(error.localizedDescription)); Log.note("engine: parakeet failed \(error.localizedDescription)")
         }
     }
 
     /// Downloads the Instant engine the first time (about 600 MB), then loads it. Later launches load it from disk.
-    private func prepareLive() async {
-        let mine = generation
+    @MainActor private func prepareLive(mine: Int) async {
+        guard generation == mine else { return }
         func current() -> Bool { generation == mine }
         do {
             if live == nil {
@@ -181,8 +205,10 @@ final class Transcriber {
                 let t = Date()
                 let m = StreamingUnifiedAsrManager(config: UnifiedConfig(leftFrames: 70, chunkFrames: 7, rightFrames: 7))
                 try await m.loadModels(to: nil, configuration: nil) { [weak self] p in
-                    guard let self, self.generation == mine, !Self.liveOnDisk else { return }
-                    self.set(.downloading(min(99, Int(p.fractionCompleted * 100))))
+                    Task { @MainActor in
+                        guard let self, self.generation == mine, case .downloading = self.state, !Self.liveOnDisk else { return }
+                        self.set(.downloading(min(99, Int(p.fractionCompleted * 100))))
+                    }
                 }
                 guard current() else { Log.note("engine: instant loaded after you switched away, not used"); return }
                 live = m
@@ -201,13 +227,23 @@ final class Transcriber {
 
     /// The Instant engine stopped answering: set it aside (it may still be busy, so it is never handed to another
     /// dictation) and load a fresh one from disk, a few seconds.
-    func replaceStuckLive() {
-        DispatchQueue.main.async { [self] in
-            live = nil
-            liveGate = Gate()
-            set(.checking)
-            Task { await prepareLive() }
+    @MainActor private func liveSession() -> Session {
+        let gate = liveGate
+        let s = Session(live: live, liveGate: gate)
+        s.onStuck = { [weak self] in
+            Task { @MainActor in
+                guard let self, self.liveGate === gate else { return }
+                self.live = nil
+                self.liveGate = Gate()
+                guard self.selectedEngine == "live" else { return }
+                self.generation += 1
+                let mine = self.generation
+                self.format = nil
+                self.set(.checking)
+                await self.prepareLive(mine: mine)
+            }
         }
+        return s
     }
 
     /// A second hearing of the same audio, for pointing out words to check (D-817): Parakeet, about 0.15 s.
@@ -247,14 +283,21 @@ final class Transcriber {
     }
 
     /// Downloads Whisper the first time (626 MB), then loads it. Later launches load it from disk with no network.
-    private func prepareWhisper() async {
+    @MainActor private func prepareWhisper(mine: Int) async {
         do {
             if !Self.whisperOnDisk { set(.downloading(0)) }
-            try await fetchWhisper { [weak self] p in self?.set(.downloading(Int(p * 100))) }
+            try await fetchWhisper { [weak self] progress in
+                Task { @MainActor in
+                    guard let self, self.generation == mine, case .downloading = self.state else { return }
+                    self.set(.downloading(Int(progress * 100)))
+                }
+            }
+            guard generation == mine else { return }
             format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)
             set(.ready)
             Log.note("engine: ready, whisper")
         } catch {
+            guard generation == mine else { return }
             set(.failed(error.localizedDescription)); Log.note("engine: whisper failed \(error.localizedDescription)")
         }
     }
@@ -286,9 +329,9 @@ final class Transcriber {
 
     var audioFormat: AVAudioFormat? { format }
 
-    private func set(_ s: State) {
+    @MainActor private func set(_ s: State) {
         guard s != state || s == .checking else { return }
-        state = s; DispatchQueue.main.async { self.onState(s) }
+        state = s; onState(s)
     }
 
     /// Streaming as a test: the same cuts a live dictation makes, run over a file as if it were being recorded.
@@ -1073,7 +1116,7 @@ final class Transcriber {
         }
     }
 
-    func session(_ config: Config) -> (Session, (any SpeechModule)?) {
+    @MainActor func session(_ config: Config) -> (Session, (any SpeechModule)?) {
         if config.engine == "whisper" {
             let s = Session(whisper: whisper)
             if config.draftMode == true { s.drafter = parakeet }
@@ -1082,9 +1125,7 @@ final class Transcriber {
         }
         if config.engine == "parakeet" { return (Session(parakeet: parakeet), nil) }
         if config.engine == "live" {
-            let s = Session(live: live, liveGate: liveGate)
-            s.onStuck = { [weak self] in self?.replaceStuckLive() }
-            return (s, nil)
+            return (liveSession(), nil)
         }
         let s = Session()
         // Learning the user's voice needs the audio, which the Mac's own engine doesn't otherwise keep.
@@ -1139,7 +1180,7 @@ final class Transcriber {
 
     /// Passive dictation timing, using the normal session and release wait without touching another app's text.
     func liveWordsDictationProbe(_ audio: [Float], config: Config) async throws -> (engine: Int, done: Int, words: Int) {
-        let (s, module) = session(config)
+        let (s, module) = await session(config)
         defer { s.cancel() }
         s.start(module: module, vocabulary: [])
         if config.engine == "whisper" {
@@ -1342,16 +1383,23 @@ final class Transcriber {
         return segs.filter { !$0.text.isEmpty }
     }
 
+    enum FileTranscriptionError: LocalizedError {
+        case instantTimedOut
+        var errorDescription: String? { "Instant timed out. Try again when the engine is ready." }
+    }
+
     /// Runs the engine over an audio file and returns the text. For checking the engine without a microphone.
     func transcribeFile(_ url: URL, config: Config) async throws -> String {
         if config.engine == "parakeet", let parakeet {
             return try await Self.parakeetText(parakeet, try AudioProcessor.loadAudioAsFloatArray(fromPath: url.path))
         }
         if config.engine == "live" {
-            guard live != nil else { throw NSError(domain: "RedpenVoice", code: 4, userInfo: [NSLocalizedDescriptionKey: "Instant is not loaded"]) }
+            let s = try await MainActor.run {
+                guard live != nil else { throw NSError(domain: "RedpenVoice", code: 4, userInfo: [NSLocalizedDescriptionKey: "Instant is not loaded"]) }
+                return liveSession()
+            }
             // Fed in 160 ms pieces as a microphone would, through a session, so the check runs the live path.
             let audio = try AudioProcessor.loadAudioAsFloatArray(fromPath: url.path)
-            let s = Session(live: live, liveGate: liveGate)
             s.start(module: nil, vocabulary: [])
             let f = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)!
             for i in stride(from: 0, to: audio.count, by: 2560) {
@@ -1361,7 +1409,9 @@ final class Transcriber {
                 audio.withUnsafeBufferPointer { b.floatChannelData![0].update(from: $0.baseAddress! + i, count: n) }
                 s.push(b)
             }
-            return try await s.finish()
+            let text = try await s.finish()
+            guard !s.endingLost else { throw FileTranscriptionError.instantTimedOut }
+            return text
         }
         if config.engine == "whisper" {
             guard let whisper else { throw NSError(domain: "RedpenVoice", code: 4, userInfo: [NSLocalizedDescriptionKey: "Whisper is not loaded"]) }

@@ -64,5 +64,5 @@ public enum WordsLand {
         return .checkTheBox
     }
 
-    public static let checkNote = "Didn't see it land. Check the box. ⌃⌥V has it"
+    public static let checkNote = "Check the box before adding missing words."
 }

@@ -100,3 +100,53 @@ final class BugHuntTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: next, encoding: .utf8), "new")
     }
 }
+
+extension BugHuntTests {
+    func testUncertainDeliveryDoesNotInviteAPaste() {
+        XCTAssertFalse(WordsLand.checkNote.contains("⌃⌥V"))
+        let uncertain = Entry(raw: "test", seconds: 1, app: "test", inserted: nil)
+        XCTAssertNil(try JSONDecoder().decode(Entry.self, from: JSONEncoder().encode(uncertain)).inserted)
+        for value in [true, false] {
+            let legacy = Entry(raw: "test", seconds: 1, app: "test", inserted: value)
+            XCTAssertEqual(try JSONDecoder().decode(Entry.self, from: JSONEncoder().encode(legacy)).inserted, value)
+        }
+        let report = WordsLanded.read("2026-11-20T11:22:33Z dictation 1s, 1 words, into test, inserted uncertain")
+        XCTAssertEqual(report.dictations.first?.why, "delivery unconfirmed")
+    }
+
+    func testClosingSettingsStopsPickingAKey() throws {
+        let settings = try source("SettingsWindow", from: "final class SettingsWindow", until: "struct SettingsView")
+        XCTAssertTrue(settings.contains("windowWillClose"))
+        XCTAssertTrue(settings.contains("model.stopListening()"))
+    }
+
+    func testFileTimeoutUsesEngineRecoveryAndFailsTheImport() throws {
+        let file = try source("Transcriber", from: "func transcribeFile(", until: "if config.engine == \"whisper\"")
+        XCTAssertFalse(file.contains("let s = Session(live:"))
+        XCTAssertTrue(file.contains("s.endingLost"))
+    }
+
+    func testSoundLabelsLeaveBracketedSpeechAndPhoneNumbers() {
+        let said = "Call (416) 555-0199 [see note] *today*."
+        XCTAssertEqual(Silence.clean("[Music] " + said, peak: 0.5), said)
+    }
+
+    func testMicTestCannotDisplacePendingActiveOrFinishingSpeech() throws {
+        let start = try source("main", from: "private func toggleTestRecording(", until: "let stamp =")
+        for owner in ["pendingStart", "session", "writing"] { XCTAssertTrue(start.contains(owner), owner) }
+    }
+
+    func testRewriteRoutesWhisperDraftsToTheBar() throws {
+        let route = try source("main", from: "onBar = config.whileTalking", until: "s.onDraft =")
+        XCTAssertTrue(route.contains("rewrite"))
+    }
+
+    func testOnlyCurrentEngineLoadCanPublishReadyOrFailed() throws {
+        for (start, end) in [("func prepare(_ config", "private func prepareParakeet"),
+                             ("private func prepareParakeet", "private func prepareLive"),
+                             ("private func prepareWhisper", "static var computeOptions")] {
+            let load = try source("Transcriber", from: start, until: end)
+            XCTAssertTrue(load.contains("generation == mine"), start)
+        }
+    }
+}
