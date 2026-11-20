@@ -79,6 +79,15 @@ final class BugHuntTests: XCTestCase {
         }
     }
 
+    func testMeetingStopsOnlyOnceTerminationIsCommitted() throws {
+        let deciding = try source("main", from: "func applicationShouldTerminate(", until: "private var updateWatch")
+        let committed = try source("main", from: "func applicationWillTerminate(", until: "private var writing")
+        for sideEffect in ["liveWords.stop()", "m.stop()", "meeting = nil"] {
+            XCTAssertFalse(deciding.contains(sideEffect), "A cancelled quit must preserve an active meeting")
+            XCTAssertTrue(committed.contains(sideEffect), "A completed quit must close the recording")
+        }
+    }
+
     func testTrackReadErrorsPropagate() throws {
         let read = try source("MeetingNotes", from: "static func transcribe(", until: "static func exportAudio(")
         XCTAssertFalse(read.contains("try? FileHandle"))

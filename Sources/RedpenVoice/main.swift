@@ -858,9 +858,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Finish and save every outstanding dictation before answering AppKit.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        // A meeting being recorded is closed off on disk; the next launch offers to write its notes.
-        liveWords.stop()
-        if let m = meeting { _ = m.stop(); meeting = nil; Log.note("meeting: quit mid-meeting, the recording is kept for the next launch") }
         switch dictationQuit.request(unfinished: hasUnfinishedDictation) {
         case .finishFirst:
             Log.note("quit asked mid-dictation, finishing first")
@@ -944,7 +941,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Reopened by the watchdog after a crash: the bar says so once the engine is ready.
     private var restarted = false
 
-    func applicationWillTerminate(_ n: Notification) { Watchdog.markCleanQuit() }
+    func applicationWillTerminate(_ n: Notification) {
+        // A deferred quit can still be cancelled. Keep capturing until AppKit commits to termination.
+        liveWords.stop()
+        if let m = meeting {
+            _ = m.stop()
+            meeting = nil
+            Log.note("meeting: quit mid-meeting, the recording is kept for the next launch")
+        }
+        Watchdog.markCleanQuit()
+    }
     /// Dictations whose words are still being written. The pause is held until the last one is done.
     private var writing = 0
     /// The press whose recording the mic is feeding. Only that press may stop it.
