@@ -287,5 +287,16 @@ extension BugHuntTests {
         XCTAssertTrue(next.text.contains("already"))
         unblock.signal()
         XCTAssertEqual(finished.wait(timeout: .now() + 1), .success)
+        let deadline = Date().addingTimeInterval(1)
+        var admitted = false
+        repeat {
+            let retry = LocalNotes.run(.gemma, limit: 1) {
+                .init(text: "done", promptTokens: 0, tokens: 0, loadSeconds: 0,
+                      writeSeconds: 0, promptSeconds: 0, answerSeconds: 0)
+            }
+            admitted = retry.ok
+            if !admitted { Thread.sleep(forTimeInterval: 0.005) }
+        } while !admitted && Date() < deadline
+        XCTAssertTrue(admitted, "The completed worker must release its slot for the next summary")
     }
 }
