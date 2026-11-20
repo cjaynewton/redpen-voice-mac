@@ -42,7 +42,7 @@ public enum TextShape {
     )
     private static let listNoun = "(?:thing|item|point|question|step|reason)"
     private static let countedCorrection = regex(
-        #"(\b(?:"# + cardinal + #")[ \t]+)([\p{L}]+)[ \t]*[,;:]?[ \t]+(?:no[ \t]*,?[ \t]+wait|scratch[ \t]+that)\b[ \t]*[.,;:]?[ \t]*(?:actually[ \t]*,?[ \t]+)?("# +
+        #"(\b(?:"# + cardinal + #"))(?:[ \t]+([\p{L}]+))?[ \t]*[,;:]?[ \t]+(?:no[ \t]*,?[ \t]+wait|scratch[ \t]+that)\b[ \t]*[.,;:]?[ \t]*(?:actually[ \t]*,?[ \t]+)?("# +
         cardinal + #")[ \t]+("# + listNoun + #"s)\b"#, caseInsensitive: true
     )
     private static let greetingPattern = regex(
@@ -63,7 +63,7 @@ public enum TextShape {
         #"(?:(?<!\b[ap]\.m)\.(?=\s|$)|(?<=\b[ap]\.m)\.(?=[ \t]*(?-i:\p{Lu})|\n|$)|:(?![0-9])|\n)"#,
         caseInsensitive: true
     )
-    private static let pointsLead = regex(
+    private static let declarationLead = regex(
         #"(?:^|[.!?:;,\n])[ \t]*(?:(?:i|we)[ \t]+(?:have(?:[ \t]+got)?|(?:want|need|have)[ \t]+to[ \t]+(?:make|cover))|(?:i|we)['’]ve[ \t]+got|(?:here|there)[ \t]+are)[ \t]+$"#,
         caseInsensitive: true
     )
@@ -251,21 +251,21 @@ public enum TextShape {
         for match in matches(declaration, in: text) {
             guard let expected = count(capture(1, from: match, in: text)), expected >= 2,
                   let range = Range(match.range, in: text) else { continue }
-            // Points may be a score. Require an announcement when they are
-            // embedded in a clause.
-            if capture(2, from: match, in: text).lowercased() == "points",
-               !isClauseStart(match, in: text),
-               matches(pointsLead, in: String(text[..<range.lowerBound])).isEmpty { continue }
             let prefix = trimmed(String(text[..<range.upperBound]))
             let body = trimmed(String(text[range.upperBound...]))
             let sentences = split(after: sentenceBreak, in: body)
-            if expected == 2, let first = sentences.first, first.last == "?" {
+            let announced = isClauseStart(match, in: text) ||
+                !matches(declarationLead, in: String(text[..<range.lowerBound])).isEmpty
+            let asksForTwo = ["questions", "things"].contains(capture(2, from: match, in: text).lowercased())
+            if expected == 2, announced || asksForTwo, let first = sentences.first, first.last == "?" {
                 let clauses = split(on: transition, in: first)
                 if clauses.count == 2, let list = render(prefix: prefix, items: clauses) {
                     let rest = sentences.dropFirst().joined(separator: " ")
                     return rest.isEmpty ? list : list + "\n\n" + rest
                 }
             }
+            // A reported quantity ("we shipped two items") does not introduce a list.
+            guard announced else { continue }
             if sentences.count == expected { return render(prefix: prefix, items: sentences) }
 
             // A single sentence can enumerate items. A multi-sentence enumeration

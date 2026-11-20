@@ -115,6 +115,9 @@ final class TextShapeTests: XCTestCase {
         check("I have two items at 2.5 kg. Bring them.")
         check("Two steps at 9 a.m. Print the deck.")
         check("Two things about the 5:30 call. It is recorded.")
+        check("We shipped two items. The shop closed. We drove home.")
+        let restarted = "Two, no wait. Actually three things: chalk; rope; tape."
+        check(restarted, "three things:\n\n1. chalk\n2. rope\n3. tape.")
         check("The demo scored two points. The crowd was quiet. We left early.")
         check("Two things about the 5:30 call: take notes and send them.",
               "Two things about the 5:30 call:\n\n1. take notes\n2. send them.")
