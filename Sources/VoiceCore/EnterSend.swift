@@ -72,7 +72,9 @@ public struct EnterSend: Sendable {
 
     /// A key-down. Voice's own presses (`own`) always pass, so the Enter Voice sends is never held again.
     public mutating func keyDown(code: Int, flags: UInt64, own: Bool, repeated: Bool, now: Double) -> Decision {
-        guard !own, Self.owns(keyCode: code, flags: flags, talkKeys: talkKeys) else { return .pass }
+        guard !own else { return .pass }
+        if repeated, held.contains(code) { return .swallow }
+        guard Self.owns(keyCode: code, flags: flags, talkKeys: talkKeys) else { return .pass }
         if let w = waiting {
             held.insert(code)
             if repeated { return .swallow }

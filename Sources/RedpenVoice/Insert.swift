@@ -767,7 +767,7 @@ enum Insert {
     @MainActor static func type(_ text: String, while still: () async -> Bool = { true }) async -> Bool {
         let app = NSWorkspace.shared.frontmostApplication?.processIdentifier
         var ok = false
-        for chunk in Array(text.utf16).chunks(of: 20) {
+        for chunk in typingChunks(text) {
             if NSWorkspace.shared.frontmostApplication?.processIdentifier != app { Log.note("insert: app changed while typing, stopped"); return false }
             guard await still() else { Log.note("insert: you typed or clicked, stopped"); return false }
             // A tab change keeps the same app: check the place itself too, so the rest never become page shortcuts.
@@ -786,8 +786,23 @@ enum Insert {
         guard ok else { return false }
         return await still()
     }
-}
-
-private extension Array {
-    func chunks(of n: Int) -> [[Element]] { stride(from: 0, to: count, by: n).map { Array(self[$0..<Swift.min($0 + n, count)]) } }
+    /// One event holds at most 20 UTF-16 units. Keep an emoji together where it fits.
+    /// Unusually long graphemes may span events, always at a Unicode scalar boundary.
+    static func typingChunks(_ text: String) -> [[UInt16]] {
+        var chunks: [[UInt16]] = [], chunk: [UInt16] = []
+        func append(_ units: String.UTF16View) {
+            if chunk.count + units.count > 20, !chunk.isEmpty {
+                chunks.append(chunk)
+                chunk.removeAll(keepingCapacity: true)
+            }
+            chunk.append(contentsOf: units)
+        }
+        for character in text {
+            let value = String(character)
+            if value.utf16.count <= 20 { append(value.utf16) }
+            else { for scalar in value.unicodeScalars { append(String(scalar).utf16) } }
+        }
+        if !chunk.isEmpty { chunks.append(chunk) }
+        return chunks
+    }
 }

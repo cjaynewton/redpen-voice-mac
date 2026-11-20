@@ -236,7 +236,10 @@ enum MeetingNotes {
         }
         if let saved = manifest.notesFile, fm.fileExists(atPath: saved) {
             file = URL(fileURLWithPath: saved)
-            transcript = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+            transcript = try String(contentsOf: file, encoding: .utf8)
+            let said = Meeting.said(Meeting.transcript(inFile: transcript))
+            result.others = said.filter { $0.speaker == Speaker.others.rawValue }.count
+            result.me = said.count - result.others
             Log.note("meeting: notes already saved, finishing the audio and summary")
         } else {
             let total = max(1, meSecs + othersSecs)
@@ -299,7 +302,12 @@ enum MeetingNotes {
             }
         }
         var summaryNote = "skipped", claudeFailed: String?, wrote = false, saveFailed = false
-        if summarize, !transcript.contains("\n## Summary\n") {
+        if summarize, transcript.contains("\n## Summary\n") {
+            let page = AfterCallPage.read(transcript)
+            // A recovered basic summary is as eligible for an upgrade as a freshly written one.
+            if page.basic || page.noSummary != nil { summaryNote = "saved" }
+            else if page.byline?.hasPrefix("Written by Claude (your account)") == true { summaryNote = "claude" }
+        } else if summarize {
             // Above the transcript, where it's read first (D-956); the transcript was saved on its own already.
             let who = await writer()
             let r = await Self.summarize(file, writer: who) { p, w in Task { @MainActor in progress(p, w) } }

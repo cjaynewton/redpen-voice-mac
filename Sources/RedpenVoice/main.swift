@@ -3710,6 +3710,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             do {
                 let audio = try await FileAudio.readable(url)
+                defer { if audio != url { try? FileManager.default.removeItem(at: audio) } }
                 let text = self.names.apply(try await self.engine.transcribeFile(audio, config: self.config))
                 let name = url.deletingPathExtension().lastPathComponent + " transcript.txt"
                 var out = url.deletingLastPathComponent().appendingPathComponent(name)
@@ -3717,7 +3718,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     out = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop").appendingPathComponent(name)
                 }
                 out = try MeetingFiles.saveNewTranscript(text, preferred: out)
-                if audio != url { try? FileManager.default.removeItem(at: audio) }
                 self.hud.flash("Saved \(text.split(separator: " ").count) words", ok: true, for: 2)
                 NSWorkspace.shared.open(out)
                 Log.note("file transcribed: \(text.split(separator: " ").count) words")
@@ -3795,6 +3795,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let r = BetterSummary.write(file: file, helper: h, command: command)
             await MainActor.run {
                 guard let self else { return }
+                if r.ok { self.afterCall.reload(file) }
                 let text = r.ok ? "\(BetterSummary.cap(who))'s summary is on top of the notes" : r.message
                 // Only over its own "Asking…": a newer meeting's offer or progress keeps the bar.
                 if self.meeting == nil, case .busy = self.meetingBar.mode { self.meetingBar.finish(text, ok: r.ok) } else { self.hud.flash(text, for: 3.5) }
@@ -3853,10 +3854,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         afterCall.retryStatus(.init(message: "Getting ready to write notes…", progress: 0), for: file)
         Task { [weak self] in
             guard let self else { return }
-            let outcome = await MeetingNotesRetry.run(file, claudeNotes: offerClaude ? nil : self.config.claudeNotes, ask: {
+            let installed = BetterSummary.path("claude") != nil
+            let choice: Bool? = installed ? (offerClaude ? nil : self.config.claudeNotes) : false
+            let outcome = await MeetingNotesRetry.run(file, claudeNotes: choice, ask: {
                 await self.whenNotDictating()
                 guard self.meeting == nil, self.afterCall.isShowing(file) else { return nil }
                 // A setting changed while waiting is respected unless the user explicitly chose the Claude link.
+                guard BetterSummary.path("claude") != nil else { return false }
                 if !offerClaude, let choice = self.config.claudeNotes { return choice }
                 return self.askClaudeNotes(timeout: false)
             }, summarize: { file, writer in
@@ -3874,7 +3878,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.notesRetryFile = nil
             self.notesStatus = nil
             self.afterCall.retryStatus(.init(message: outcome.message,
-                                           offerClaude: outcome == .appleUnavailable && self.config.claudeNotes != true),
+                                           offerClaude: outcome == .appleUnavailable && self.config.claudeNotes != true && BetterSummary.path("claude") != nil),
                                        for: file, refresh: outcome == .written || outcome == .alreadyWritten)
             // Keep another meeting's recording bar. A closed page stays closed, including after a failure.
             if self.meeting == nil, case .writing = self.meetingBar.mode { self.meetingBar.hide() }

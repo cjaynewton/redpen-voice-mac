@@ -6,6 +6,22 @@ import XCTest
 // These wiring checks exercise the delivery edges we cannot drive without taking control
 // of a real user's keyboard, application windows or microphone. Pure rules have behavioral tests.
 final class BugHuntTests: XCTestCase {
+    private static let testLog = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    private static var previousLog: String?
+
+    override class func setUp() {
+        super.setUp()
+        previousLog = ProcessInfo.processInfo.environment["REDPEN_VOICE_TEST_LOG"]
+        setenv("REDPEN_VOICE_TEST_LOG", testLog.path, 1)
+    }
+
+    override class func tearDown() {
+        try? FileManager.default.removeItem(at: testLog)
+        if let previousLog { setenv("REDPEN_VOICE_TEST_LOG", previousLog, 1) }
+        else { unsetenv("REDPEN_VOICE_TEST_LOG") }
+        super.tearDown()
+    }
+
     private func source(_ name: String, from start: String, until end: String) throws -> String {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         let file = root.appendingPathComponent("Sources/RedpenVoice").appendingPathComponent(name + ".swift")
@@ -148,5 +164,105 @@ extension BugHuntTests {
             let load = try source("Transcriber", from: start, until: end)
             XCTAssertTrue(load.contains("generation == mine"), start)
         }
+    }
+}
+
+extension BugHuntTests {
+    func testMicLevelIsReadAndClearedUnderRecorderLock() throws {
+        let callback = try source("Recorder", from: "func captureOutput(", until: "func begin(")
+        XCTAssertFalse(callback.contains("if let level { level("))
+        let stop = try source("Recorder", from: "func end()", until: "func ")
+        XCTAssertFalse(stop.contains("lock.unlock()\n        level = nil"))
+    }
+
+    func testHeldReturnSwallowsHardwareRepeatsAfterRelease() {
+        var key = EnterSend()
+        key.arm(now: 1)
+        XCTAssertEqual(key.keyDown(code: 36, flags: 0, own: false, repeated: false, now: 1), .hold(id: 1))
+        XCTAssertEqual(key.release(id: 1), 36)
+        XCTAssertEqual(key.keyDown(code: 36, flags: 0, own: false, repeated: true, now: 2), .swallow)
+        XCTAssertEqual(key.keyUp(code: 36, own: false), .swallow)
+    }
+
+    func testTypingNeverSplitsSurrogates() throws {
+        let type = try source("Insert", from: "static func type(_ text:", until: "return await still()")
+        XCTAssertFalse(type.contains("Array(text.utf16).chunks"))
+        for emoji in ["😀", "👩🏽‍💻", "👨‍👩‍👧‍👦"] {
+            let text = String(repeating: "a", count: 19) + emoji + "z"
+            let chunks = Insert.typingChunks(text)
+            XCTAssertTrue(chunks.allSatisfy { !$0.isEmpty && $0.count <= 20 })
+            XCTAssertEqual(chunks.map { String(decoding: $0, as: UTF16.self) }.joined(), text)
+        }
+    }
+
+    func testQuotedSentenceKeepsNextCapital() {
+        XCTAssertEqual(Fit.text("Then go.", before: "She said “Yes.” ", after: nil, keep: []), "Then go.")
+        XCTAssertEqual(Fit.text("Then go.", before: "She said “yes” ", after: nil, keep: []), "then go.")
+    }
+
+    func testLongClickPasteAndMeetingWriteFailureAreCounted() {
+        let r = WordsLanded.read([
+            "insert: cursor not in a text box (AXGroup), waiting for a click",
+            "dictation 130s, 5 words, into test, inserted false",
+            "insert: long talk pasted after a click into AXTextArea, true",
+            "meeting: recording stopped saving, 3",
+        ].map { "2026-11-20T11:22:33Z " + $0 }.joined(separator: "\n"))
+        XCTAssertEqual(r.dictations.first?.outcome, .landed)
+        XCTAssertTrue(r.events.contains { $0.name == "meeting: audio write failed" })
+    }
+
+    func testBarSummaryRefreshesOnlyItsOwnPage() throws {
+        let action = try source("main", from: "private func betterSummary(", until: "private func notesWriter(")
+        XCTAssertTrue(action.contains("afterCall.reload(file)"))
+    }
+
+    func testLoggingSerializesAppendAndRotation() throws {
+        let log = try source("Log", from: "static func note(", until: "if written")
+        XCTAssertTrue(log.contains("lock.lock()"))
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        DispatchQueue.concurrentPerform(iterations: 250) { Log.append("event-\($0)", to: file) }
+        let rows = try String(contentsOf: file, encoding: .utf8).split(separator: "\n")
+        XCTAssertEqual(rows.count, 250)
+        XCTAssertEqual(Set(rows.compactMap { $0.split(separator: " ").last.map(String.init) }),
+                       Set((0..<250).map { "event-\($0)" }))
+    }
+
+    func testResumedMeetingReadsSavedSpeechForOffer() async throws {
+        let saved = try source("MeetingNotes", from: "if let saved = manifest.notesFile, fm.fileExists", until: "let total = max(1")
+        XCTAssertTrue(saved.contains("Meeting.said"))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let work = root.appendingPathComponent("work")
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: false)
+        let file = root.appendingPathComponent("saved.md")
+        let original = "# Meeting\n\n## Summary\n\n" + Meeting.summaryLabel + "\n\n## Transcript\n\n[00:01] Me: Example.\n[00:04] Others: Answer."
+        try Data(original.utf8).write(to: file)
+        var manifest = MeetingManifest(started: Date())
+        manifest.notesFile = file.path
+        try MeetingNotes.save(manifest, in: work)
+        var config = Config()
+        config.meetingsFolder = root.path
+        config.keepMeetingAudio = false
+        let result = try await MeetingNotes.write(work, engine: Transcriber(), config: config, names: Names(text: ""),
+                                                  writer: { XCTFail("Saved summary requested a writer"); return .apple },
+                                                  progress: { _, _ in })
+        XCTAssertEqual(result.meLines, 1)
+        XCTAssertEqual(result.othersLines, 1)
+        XCTAssertNotEqual(result.summary, "skipped")
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), original)
+    }
+
+    func testRetryChecksClaudeAvailability() throws {
+        let retry = try source("main", from: "private func writeNotesAgain(", until: "private func getBetterNotes(")
+        XCTAssertTrue(retry.contains("BetterSummary.path(\"claude\")"))
+    }
+
+    func testTemporaryMediaCleanupOnFailure() throws {
+        let file = try source("main", from: "let audio = try await FileAudio.readable", until: "NSWorkspace.shared.open(out)")
+        XCTAssertTrue(file.contains("defer"))
+        let export = try source("FileAudio", from: "let out =", until: "return out")
+        XCTAssertTrue(export.contains("removeItem"))
     }
 }

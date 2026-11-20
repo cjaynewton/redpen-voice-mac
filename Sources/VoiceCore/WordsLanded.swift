@@ -124,6 +124,7 @@ public enum WordsLanded {
         ("insert: couldn't confirm taking the typed words back out", "typed words not taken back"),
         ("hold key: release was missed", "missed key release"),
         ("meeting: no sound from the Mac", "meeting: no sound from the Mac"),
+        ("meeting: recording stopped saving", "meeting: audio write failed"),
         ("meeting: write failed", "meeting: audio write failed"),
         ("watchdog: the app ended without quitting", "restarted after a crash"),
         ("watchdog: three crashes in a minute", "three crashes in a minute, not reopened"),
@@ -182,7 +183,7 @@ public enum WordsLanded {
             }
             // How words waiting for a click ended.
             if let w = waiting {
-                if m.hasPrefix("insert: pasted after a click into ") {
+                if m.hasPrefix("insert: pasted after a click into ") || m.hasPrefix("insert: long talk pasted after a click into ") {
                     if m.hasSuffix(", true"), !waitUnseen { r.dictations[w].outcome = .landed; r.dictations[w].why = nil; waiting = nil; waitUnseen = false }
                     else { settle(m.hasSuffix(", true") ? "no text box, typing not seen after the click" : "no text box, couldn't type after the click") }
                 }

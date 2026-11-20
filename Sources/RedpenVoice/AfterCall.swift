@@ -91,6 +91,13 @@ final class AfterCall: NSObject, WKScriptMessageHandler, WKNavigationDelegate, N
     /// The same notes again, after the voices were named.
     func reload() { if let f = file, window?.isVisible == true { show(f) } }
 
+    /// Refresh a completed summary without reopening or raising the window.
+    func reload(_ file: URL) {
+        guard isShowing(file), let html = Self.page(for: file, retry: retries[file] ?? .init()) else { return }
+        stop()
+        web?.loadHTMLString(html, baseURL: nil)
+    }
+
     /// Update only the page the user left open. Never reopen a dismissed window or replace another meeting's page.
     func retryStatus(_ state: MeetingNotesRetry.Presentation, for file: URL, refresh: Bool = false) {
         retries[file] = state

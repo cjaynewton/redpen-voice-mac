@@ -69,9 +69,12 @@ final class Recorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput, didOutput sb: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let target, let (buf, ch) = Recorder.pcm(sb, format: target, channels: channels) else { return }
         if firstBuffer { firstBuffer = false; Log.note("mic: first buffer \(buf.frameLength) frames, reading channel \(ch + 1) of \(channels)") }
-        if let level { level(Recorder.loudness(buf)) }
-        lock.lock(); let watching = watcher; lock.unlock()
-        watching?(Recorder.loudness(buf))
+        let (onLevel, watching) = lock.withLock { (level, watcher) }
+        if onLevel != nil || watching != nil {
+            let loudness = Recorder.loudness(buf)
+            onLevel?(loudness)
+            watching?(loudness)
+        }
         lock.lock()
         if let live {
             pushedFrames += buf.frameLength
@@ -103,14 +106,13 @@ final class Recorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
 
     /// The key came up: stop handing audio over. Capture keeps running for next time.
     func end() {
-        lock.lock(); live = nil; firstLive = nil; lock.unlock()
-        level = nil
+        lock.withLock { live = nil; firstLive = nil; level = nil }
     }
 
     func stopEngine() {
         session?.stopRunning()
         session = nil
-        lock.lock(); ring.removeAll(); ringFrames = 0; live = nil; lock.unlock()
+        lock.lock(); ring.removeAll(); ringFrames = 0; live = nil; firstLive = nil; level = nil; lock.unlock()
     }
 
     /// Copies the louder of the first two captured channels into a PCM buffer of the engine's format.
