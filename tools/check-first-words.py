@@ -102,7 +102,7 @@ wiring_checks += [
     ("release shrinks the hold to tabs not reached yet", "hold.remaining(after: result)" in block(app_source, "private func releaseBrowserPause(") and "progress:" in block(app_source, "private func releaseBrowserPause(")),
     ("a hold never outlives one release pass", "if result.unresolved.isEmpty" not in app_source and "self.pausedMedia = false; self.browserResume = nil" in block(app_source, "private func releaseBrowserPause(")),
     ("one log line per release and resumed only when played", block(app_source, "private func releaseBrowserPause(").count("Log.note(") == 2 and 'Log.note("media: resumed")' not in block(app_source, "private func resumeNow()") and "no answer timed_out" not in media_adapter),
-    ("one log line per pause ask with measured times", block(media_adapter, "static func pauseBrowser(").count("Log.note(") == 1 and "elapsed_ms=4000" not in media_adapter and "onProgress" not in block(media_adapter, "static func pauseBrowser(") and "Chrome pause, " not in app_source),
+    ("one log line per pause ask with measured times", block(media_adapter, "static func pauseBrowser(").count('Log.note("media browser: pause ') == 1 and "elapsed_ms=4000" not in media_adapter and "onProgress" not in block(media_adapter, "static func pauseBrowser(") and "Chrome pause, " not in app_source),
     ("zero confirmed pauses hand back no hold", "done(hold.holds ? .chrome(token: token, hold: hold) : nil, result)" in media_adapter),
     ("loose ends get one idle look", "mediaLooseEnds.take()" in block(app_source, "private func tidyMediaLooseEnds()") and "tidyMediaLooseEnds()" in block(app_source, "private func resumeMedia()")),
     ("completed resume clears its takeover reference", "self.browserResume = nil" in block(app_source, "private func releaseBrowserPause(")),
@@ -112,9 +112,11 @@ wiring_checks += [
 ]
 chrome_media = block(app_source, "private func startChromeMedia(")
 settings_source = (ROOT / "Sources/RedpenVoice/SettingsWindow.swift").read_text()
+indicator_preview = (ROOT / "Sources/RedpenVoice/IndicatorSettingsPreview.swift").read_text()
+indicator_source = (ROOT / "Sources/RedpenVoice/VoiceIndicator.swift").read_text()
 wiring_checks += [
-    ("level bar setting has no Off and no stale help line", 'Text("Classic bars").tag("classic")\n' in settings_source and settings_source.count('tag("off")') == 1 and "near the bottom of the screen" not in settings_source and 'row("Level bar") {' in settings_source),
-    ("a config saved with the level bar off still loads as the pen line", 'model.config.levelLook == "off" ? "pen" : model.config.levelLook' in settings_source and 'var levelLook: String { showLevel ? (levelStyle ?? "pen") : "off" }' in (ROOT / "Sources/RedpenVoice/Config.swift").read_text() and app_source.count('config.levelLook == "off"') == 3),
+    ("indicator choices have no Off and use the native waveform chooser", 'IndicatorShapeChoices(selection: $indicatorShape' in settings_source and 'VoiceIndicator.Shape.allCases' in indicator_preview and 'case ribbon, strokes, thread' in indicator_source and "near the bottom of the screen" not in settings_source),
+    ("a config saved with the level bar off still loads as the pen line", 'config.levelLook == "off" ? "pen" : config.levelLook' in app_source and 'var levelLook: String { showLevel ? (levelStyle ?? "pen") : "off" }' in (ROOT / "Sources/RedpenVoice/Config.swift").read_text() and app_source.count('config.levelLook == "off"') == 3),
     ("draft blocked line names the kind and never the key", all(term in block(app_source, "private func draftBlocked(") for term in ["category=click", "category=\\((input.kind ?? .otherKey).rawValue)"]) and all(term not in block(app_source, "private func draftBlocked(") for term in ["keyAt", "nearestTalkAt", "keyCode"])),
     ("accessibility skip is for live pieces only and logged once", "let typeDirectly = confirmed && app.map { axMemory.skips($0) } == true" in insert_source_early and "if let app, axMemory.missed(app) {" in insert_source_early),
     ("drafts cut from the first sound and wake every tenth of a second", "let chunker = DraftChunker()" in block(session, "func streamDrafts()") and "milliseconds(100)" in block(session, "func streamDrafts()") and "first: !wroteWords" in block(session, "func streamDrafts()")),
@@ -146,7 +148,7 @@ wiring_checks += [
     ("new press preserves finishing session tail", "invalidateTail" not in begin and "clearDraftTailLocked" not in begin),
     ("Escape cancels cache and tasks", "clearDraftTailLocked()" in block(session, "func cancel()") and "session?.cancel()" in block(app_source, "private func discard()")),
     ("ending waits for capture before finish", block(app_source, "private func end()").index("self.recorder.end()") < block(app_source, "private func end()").index("s.finish()")),
-    ("Enter waits for checked finish and confirmed delivery", block(app_source, "private func end()").index("s.finish()") < block(app_source, "private func end()").index("self.finishEnter(gen: gen, wordsIn: inserted && !(long && s.endingLost))")),
+    ("Enter waits for checked finish and confirmed delivery", block(app_source, "private func end()").index("s.finish()") < block(app_source, "private func end()").index("self.finishEnter(gen: gen, wordsIn: inserted && deliveryVerified && !s.endingLost && !newer && !text.isEmpty, checked: text)")),
     ("tail work never publishes draft or check", all(term not in block(session, "private func prepareDraftTail(") for term in ["onDraft?", "onCheck?", "pieces.append("])),
     ("tail staging never starts inference or an asynchronous job", all(term not in block(session, "private func prepareDraftTail(") for term in ["whisperText", "Task.detached", "Task {", "gate.acquire"])),
     ("tail staging never seals cleanup", "cleanupSealed = true" not in block(session, "private func prepareDraftTail(")),
@@ -172,6 +174,7 @@ wiring_checks += [
 ]
 end_source = block(app_source, "private func end()")
 queued_finish = end_source[end_source.index("await self.edits.enqueue"):]
+enter_tap = (ROOT / "Sources/RedpenVoice/EnterSendTap.swift").read_text()
 wiring_checks += [
     ("discard considers unconfirmed and partial attempts", "d.typedAny || d.deliveryUncertain" in block(app_source, "private func discard()")),
     ("discard proves uncertain draft before removal", "reconcileLateDraft(d)" in block(app_source, "private func removeDrafts(") and "guard d.lateDraft == nil else { return false }" in app_source),
@@ -181,7 +184,8 @@ wiring_checks += [
     ("queued finish revalidates tap before editing", "guard self.deliveries.waitForTap(after: gen) <= 0" in queued_finish),
     ("Paste last serialized and revalidates generation", "edits.enqueue" in block(app_source, "private func pasteLastNow(") and "self.delivery == gen" in block(app_source, "private func pasteLastNow(")),
     ("waiting timer coalesces pending edit jobs", "!self.waitingCheckPending" in block(app_source, "private func holdForClick(")),
-    ("Return and backstop respect same posting boundary", "EditBoundary.shared.sendWhenSafe" in (ROOT / "Sources/RedpenVoice/EnterSendTap.swift").read_text()),
+    ("deferred Return validates at its posting boundary", "EditBoundary.shared.sendWhenSafe" in block(enter_tap, "private func send(") and "valid()" in block(enter_tap, "private func send(")),
+    ("both short and extended timers drop an expired Return", all(block(enter_tap, method).count("$0.dropAtDeadline(") == 2 for method in ["private func receive(", "func waitLonger("])),
     ("Enter override invalidates ending across cleanup waits", end_source.index("let endingEnterRevision = enterRevision") < end_source.index("s.finish()") and "var newer = self.delivery != gen || self.enterRevision != endingEnterRevision" in queued_finish),
     ("main hardware check asynchronously awaits listener", "await DraftSafety.resolveHardwareAsync" in block(app_source, "private func draftQuiet(") and "await DraftSafety.resolveHardwareAsync" in block(app_source, "private static func userQuietSinceAsync(")),
 ]
@@ -211,7 +215,7 @@ wiring_checks += [
     ("in-flight completion exemption is only on insertion", "completingDraft: true" in block(app_source, "private func typeDraft(") and app_source.count("completingDraft: true") == 1),
     ("posted prefix uses exact count", "text: padded, postedUTF16: typedCount" in insert_source),
     ("hidden idle orders out", "panel.orderOut(nil)" in block(hud_source, "func rest()")),
-    ("stopped caption is empty", 'box.message = ""' in block(hud_source, "func stoppedTyping(")),
+    ("stopped caption identifies why typing stopped", all(term in block(hud_source, "func stoppedTyping(") for term in ["captionText = line", "box.message = line"])),
     ("keep bar preference saved without replacing other config", "saved.keepBarOnScreen = on; saved.save()" in app_source),
 ]
 for name, passed in wiring_checks:
@@ -326,6 +330,8 @@ enum CGEventType: Hashable { case keyDown, leftMouseDown, rightMouseDown }
 enum CGEventSource {
     enum State { case hidSystemState }
     static var times: [CGEventType: Double] = [:]
+    static var counters: [CGEventType: UInt64] = [:]
+    static func counterForEventType(_ state: State, eventType: CGEventType) -> UInt64 { counters[eventType] ?? 0 }
     static func secondsSinceLastEventType(_ state: State, eventType: CGEventType) -> Double {
         times[eventType].map { ProcessInfo.processInfo.systemUptime - $0 } ?? .infinity
     }
@@ -387,8 +393,10 @@ enum Insert {
     enum PasteShape { case whole, append }
     struct PasteResult { let landed: Bool; var posted = false }
     static var finishLeftNothing = false
-    static var pendingEdit: (element: AXUIElement, before: String, range: NSRange, inserted: String, expected: String)?
-    static func pasteContext(_ e: AXUIElement) -> [String] { ["same chat"] }
+    static var finishVerified = false, finishUncertain = false
+    typealias ExpectedEdit = (element: AXUIElement, before: String, range: NSRange, inserted: String, expected: String)
+    static var context = ["same chat"]
+    static func pasteContext(_ e: AXUIElement) -> [String] { context }
     static func paste(_ words: String, shape: PasteShape, while still: () -> Bool) async -> PasteResult {
         guard still() else { return .init(landed: false) }
         pasteCalls += 1; box += words
@@ -402,18 +410,20 @@ enum Insert {
     static func wakeElectron(_ e: AXUIElement) {}
     static func fit(_ text: String, in e: AXUIElement) -> String { text }
     static func spaced(_ text: String, before e: AXUIElement) -> String { text }
-    static func remember(_ text: String) {}
+    static var last: (text: String, element: AXUIElement, context: [String], expected: String, range: NSRange, at: Date)?
+    static var lastDictation: Int?
+    static var typedSince = false
     static func landed(in e: AXUIElement, before: String) async -> Bool { box != before }
     static var canConfirm = true
     static var onConfirm: (() -> Void)?
     static var lastEdit: (element: AXUIElement, before: String, range: NSRange, replacement: String)?
-    static func reset(_ value: String) { CGEventSource.times = [:]; box = value; deleted = 0; typed = ""; attempts = 0; canConfirm = true; onConfirm = nil; onTypeChunk = nil; axAccepts = false; axNoEffect = false; typedSome = false; typedCount = 0; dropTyping = false; partialTyping = false; pasteCalls = 0; cursorOverride = nil; cursorAccepts = true; cursorNoEffect = false; focusIsOriginal = true; onCursorSet = nil }
+    static func reset(_ value: String) { CGEventSource.times = [:]; CGEventSource.counters = [:]; last = nil; lastDictation = nil; typedSince = false; context = ["same chat"]; box = value; deleted = 0; typed = ""; attempts = 0; canConfirm = true; onConfirm = nil; onTypeChunk = nil; axAccepts = false; axNoEffect = false; typedSome = false; typedCount = 0; dropTyping = false; partialTyping = false; pasteCalls = 0; cursorOverride = nil; cursorAccepts = true; cursorNoEffect = false; focusIsOriginal = true; onCursorSet = nil }
     static func value(_ e: AXUIElement) -> String? { box }
     static func selectedRange(_ e: AXUIElement) -> NSRange? { cursorOverride ?? NSRange(location: box.utf16.count, length: 0) }
     static func focusedElement() -> (AXUIElement, Int)? { focusIsOriginal ? (element, 1) : nil }
     static var axMemory = InsertMemory()
     static func axApp(_ pid: Int) -> InsertMemory.App { .init(pid: pid, launched: 1) }
-    static func forgetLast() {}
+    static func forgetLast() { last = nil }
     static func backspace(_ count: Int, while still: () async -> Bool) async -> Int {
         attempts += 1
         var n = 0
@@ -430,10 +440,8 @@ enum Insert {
         return n
     }
     static func type(_ text: String, while still: () async -> Bool) async -> Bool {
-        let units = Array(text.utf16)
-        for from in stride(from: 0, to: units.count, by: 20) {
+        for part in typingChunks(text) {
             guard await still() else { return false }
-            let part = Array(units[from..<min(from + 20, units.count)])
             let posted = String(decoding: part, as: UTF16.self)
             typed += posted
             if !dropTyping {
@@ -517,6 +525,26 @@ final class Calls: @unchecked Sendable {
         Insert.reset(caretBox); Insert.axAccepts = true
         let sentBack = await Insert.takeBack(" Voice words", expectedBox: caretBox, from: Insert.element, while: { false })
         check("take-back adapter never deletes after send", !sentBack && Insert.box == caretBox)
+        // User-facing Take back records the actual foreground edit. Duplicate words are safe
+        // only at the original UTF-16 range, in the same field, document and caret position.
+        for change in ["none", "caret", "document", "field"] {
+            Insert.reset("same 🐝 ")
+            Insert.axAccepts = true; Insert.axNoEffect = true
+            let wrote = await Insert.finishingText("same", while: { true })
+            check("take-back records the foreground edit", wrote && Insert.box == "same 🐝 same" && Insert.last?.range == NSRange(location: 8, length: 4))
+            switch change {
+            case "caret": Insert.cursorOverride = NSRange(location: 4, length: 0)
+            case "document": Insert.context = ["another chat"]
+            case "field": Insert.focusIsOriginal = false
+            default: break
+            }
+            let answer = await Insert.undoLast()
+            if change == "none" {
+                check("take-back deletes the recorded duplicate through keys", answer == nil && Insert.box == "same 🐝 " && Insert.deleted == 4)
+            } else {
+                check("take-back preserves duplicate after " + change + " changes", answer != nil && Insert.box == "same 🐝 same" && Insert.deleted == 0)
+            }
+        }
         // An app that accepts the Accessibility insert and does nothing is remembered after two misses in a row:
         // live pieces then skip the attempt and are typed directly. The whole-dictation path still tries it.
         Insert.axMemory = InsertMemory()
@@ -566,7 +594,11 @@ final class Calls: @unchecked Sendable {
         }
         let delayed = await Insert.finishingText(" complete", while: { true })
         await late.value
-        check("finishing adapter late arrival vetoes paste", !delayed && Insert.pasteCalls == 0 && Insert.box == "old complete")
+        check("finishing adapter confirms exact late arrival without pasting", delayed && Insert.finishVerified && !Insert.finishUncertain && Insert.pasteCalls == 0 && Insert.box == "old complete")
+        Insert.reset("old")
+        Insert.onConfirm = { Insert.focusIsOriginal = false }
+        let moved = await Insert.finishingText(" complete", while: { true })
+        check("finishing adapter can confirm its original box after focus moved", moved && Insert.finishVerified && !Insert.finishUncertain && Insert.pasteCalls == 0)
         Insert.reset("old")
         Insert.dropTyping = true
         var owns = true
@@ -716,8 +748,8 @@ final class Calls: @unchecked Sendable {
         }
         Insert.onConfirm = nil; Insert.onTypeChunk = nil
 
-        // Both second Enter and cap wait only for the posting transaction, not AX confirmation.
-        for reason in ["second Enter", "Enter cap", "backstop"] {
+        // A second Enter and a verified release wait until the current edit finishes posting.
+        for reason in ["second Enter", "verified Return"] {
             Insert.reset("wrong")
             var returned = false
             Insert.onTypeChunk = {
@@ -729,6 +761,33 @@ final class Calls: @unchecked Sendable {
             check("\(reason) sends at safe boundary", returned)
         }
         Insert.onTypeChunk = nil; Insert.onConfirm = nil
+
+        // An expired automatic Return must not turn into a send. A confirmed ending just before
+        // that deadline can wait for the editor, provided it still owns the same field and caret.
+        for elapsed in [EnterSend.cap, EnterSend.cap + EnterSend.backstop] {
+            var expired = EnterSend()
+            expired.arm(now: 1)
+            _ = expired.keyDown(code: 36, flags: 0, own: false, repeated: false, now: 1)
+            check("expired held Enter cannot post", expired.dropAtDeadline(id: 1, now: 1 + elapsed) && expired.release(id: 1) == nil)
+        }
+        var nearCap = EnterSend()
+        nearCap.arm(now: 1)
+        _ = nearCap.keyDown(code: 36, flags: 0, own: false, repeated: false, now: 1)
+        check("verified ending extends the same pending Enter", nearCap.waitLonger(id: 1, now: 5.99) && !nearCap.dropAtDeadline(id: 1, now: 6.01))
+        Insert.reset("Complete words.")
+        let field = Insert.returnField()
+        let target = Insert.verifiedReturnTarget("Complete words.")
+        check("verified Return has full words at caret", field() && target?() == true)
+        Insert.cursorOverride = NSRange(location: 0, length: 0)
+        check("moving the caret invalidates a waiting Return", target?() == false && Insert.verifiedReturnTarget("Complete words.") == nil)
+        Insert.cursorOverride = nil; Insert.context = ["another chat"]
+        check("switching documents invalidates a waiting Return", !field() && target?() == false)
+        Insert.context = ["same chat"]; Insert.box = "Complete"
+        check("partial delivery has no Return destination", target?() == false && Insert.verifiedReturnTarget("Complete words.") == nil)
+        Insert.box = "Complete words."; Insert.focusIsOriginal = false
+        check("switching fields invalidates a waiting Return", !field() && target?() == false)
+        Insert.focusIsOriginal = true
+        check("the same verified target releases just once", target?() == true && nearCap.release(id: 1) == 36 && nearCap.release(id: 1) == nil)
 
         // The async listener grace catches held Enter; unknown typing and clicks still fail closed.
         var listenerReads = 0
@@ -1237,10 +1296,15 @@ with tempfile.TemporaryDirectory(prefix="first-words-", dir=ROOT / ".build") as 
     click_adapter = click_adapter.replace("__DRAFT_BLOCKED__", "@discardableResult " + block(app_source, "private func draftBlocked("))
     tests = tests.replace('        print("quick tap:', '        await runBarClickAdapterChecks(check)\n        print("quick tap:')
     click_continue = block(insert_source, "static func canCompleteDraftAfterClick(")
-    source.write_text(bar_checks + "\n" + finish_checks + "\n" + pause_checks + "\n" + stubs.replace("__PRODUCTION_GATE__", gate) + session + "\n}\n" + recording + insert_stubs + replacement_adapter + "\n" + text_adapter + "\n" + finishing_adapter + "\n" + position_adapter + "\n" + takeback_adapter + "\n" + click_continue + "\n}\n" + click_adapter + "\n" + tests)
+    field_adapter = block(insert_source, "static func returnField()")
+    return_adapter = block(insert_source, "static func verifiedReturnTarget(")
+    typing_chunks = block(insert_source, "static func typingChunks(")
+    undo_adapter = block(insert_source, "static func undoLast(")
+    remember_adapter = block(insert_source, "static func remember(")
+    source.write_text(bar_checks + "\n" + finish_checks + "\n" + pause_checks + "\n" + stubs.replace("__PRODUCTION_GATE__", gate) + session + "\n}\n" + recording + insert_stubs + replacement_adapter + "\n" + text_adapter + "\n" + finishing_adapter + "\n" + position_adapter + "\n" + takeback_adapter + "\n" + field_adapter + "\n" + return_adapter + "\n" + typing_chunks + "\n" + remember_adapter + "\n" + undo_adapter + "\n" + click_continue + "\n}\n" + click_adapter + "\n" + tests)
     core = ROOT / "Sources/VoiceCore"
-    files = [core / name for name in ["BrowserMedia.swift", "BrowserPauseOperation.swift", "BrowserResumeOperation.swift", "MediaPauseOwnership.swift", "MediaHold.swift", "MediaEcho.swift", "MediaAudio.swift", "MediaOpening.swift", "MediaGate.swift", "Chunker.swift", "DraftChunker.swift",
-                                    "Silence.swift", "FocusGate.swift", "CheckedTail.swift", "BoxText.swift", "FinishInBox.swift", "TalkingWords.swift", "EnterSend.swift", "LongTalk.swift", "BoxMatch.swift", "DictationEnding.swift", "TalkKeyState.swift", "DictationDelivery.swift", "TalkTimingTrace.swift", "TalkCapture.swift", "StartTargetWait.swift", "FastFinish.swift", "EditWait.swift", "SerialEdits.swift", "EditBoundary.swift", "DraftSafety.swift", "OwnWindowClicks.swift", "DraftInput.swift", "Names.swift", "Fillers.swift", "InsertMemory.swift"]]
+    files = [core / name for name in ["BrowserMedia.swift", "BrowserActionReport.swift", "BrowserPauseOperation.swift", "BrowserResumeOperation.swift", "MediaPauseOwnership.swift", "MediaHold.swift", "MediaEcho.swift", "MediaAudio.swift", "MediaOpening.swift", "MediaGate.swift", "Chunker.swift", "DraftChunker.swift",
+                                    "Silence.swift", "FocusGate.swift", "CheckedTail.swift", "BoxText.swift", "FinishInBox.swift", "Fit.swift", "TalkingWords.swift", "EnterSend.swift", "LongTalk.swift", "BoxMatch.swift", "DictationEnding.swift", "TalkKeyState.swift", "DictationDelivery.swift", "TalkTimingTrace.swift", "TalkCapture.swift", "StartTargetWait.swift", "FastFinish.swift", "EditWait.swift", "SerialEdits.swift", "EditBoundary.swift", "DraftSafety.swift", "OwnWindowClicks.swift", "DraftInput.swift", "Names.swift", "Fillers.swift", "InsertMemory.swift"]]
     subprocess.run(["xcrun", "swiftc", "-O", "-parse-as-library", "-swift-version", "5", str(source),
                     *map(str, files), "-o", str(tmp / "check")], cwd=ROOT, check=True)
     subprocess.run([str(tmp / "check")], cwd=ROOT, check=True, env=os.environ)
