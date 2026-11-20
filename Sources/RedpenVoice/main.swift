@@ -3324,8 +3324,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let typedLive = live.typed
                     let leftover = live.leftover
                     let typedText = live.text
+                    let draftHandled = myDrafting.map { $0.typedAny || $0.deliveryUncertain } ?? false
+                    // A mode change during dictation can leave live words in the box before Tidy runs.
+                    // Keep the full result for recovery before either draft ending can edit the box.
+                    let holdFormattedEnding = (draftHandled || typedLive > 0) && !Self.canRetypeEnding(text)
                     var rest = text
-                    if typedLive > 0 {
+                    if typedLive > 0, !holdFormattedEnding {
                         let r = self.names.apply(s.written.dropFirst(typedLive).joined(separator: " "))
                         let more = self.config.mode == "noUms" ? Fillers.strip(r) : r
                         rest = [leftover, more].filter { !$0.isEmpty }.joined(separator: leftover.hasSuffix(" ") ? "" : " ")
@@ -3344,8 +3348,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     var typedBox: StartBox?
                     // Fast draft, Whisper checks: the drafts are already in the box; Whisper's ending replaces them there, or
                     // the whole checked dictation goes where you are.
-                    let draftHandled = myDrafting.map { $0.typedAny || $0.deliveryUncertain } ?? false
-                    if let d = myDrafting, draftHandled, !newer {
+                    if let d = myDrafting, draftHandled, !holdFormattedEnding, !newer {
                         switch long ? await self.finishLongDrafts(d, s, text: text, released: releasedAt, gen: gen)
                                     : await self.finishDrafts(d, s, text: text, released: releasedAt) {
                         case .landed: inserted = true
@@ -3376,14 +3379,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     // keeps the dictation out. A box that reads empty is not a send seen.
                     let typedEarly = draftHandled || typedLive > 0
                     let earlyTyped = myDrafting?.runs.map(\.text).joined() ?? ""
-                    var kept = targetUncertain && !(self.firstRun?.isOpen == true && Insert.ownWindowInFront)
+                    let heldAfterUncheckedSend = targetUncertain && !(self.firstRun?.isOpen == true && Insert.ownWindowInFront)
                         && DictationEnding.holdsUncheckedStart(typedEarly: typedEarly, enterSeen: self.uncheckedSendDelivery == gen)
+                    var kept = holdFormattedEnding || heldAfterUncheckedSend
                     if targetUncertain, !kept, !text.isEmpty { Log.note("insert: start box unchecked, no send seen, the words go where you are") }
                     if kept, !newer, !text.isEmpty {
-                        self.keepForPaste(DictationEnding.changedNote)
-                        Log.note("insert: unchecked start box and a send was seen, kept for Paste last")
+                        self.keepForPaste(holdFormattedEnding ? WordsLand.checkNote : DictationEnding.changedNote)
+                        Log.note(holdFormattedEnding ? "insert: formatted ending with live words, kept for Paste last"
+                            : "insert: unchecked start box and a send was seen, kept for Paste last")
                     }
-                    if !draftHandled, !text.isEmpty, typedLive > 0, let b = box, !self.isAt(b) {
+                    if !draftHandled, !holdFormattedEnding, !text.isEmpty, typedLive > 0, let b = box, !self.isAt(b) {
                         if !newer {
                             let asLeft = self.unchanged(b)
                             switch DictationEnding.plan(typedInStartBox: !typedText.isEmpty, startBoxAsLeft: asLeft, inStartBox: false,
@@ -3741,11 +3746,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    nonisolated static func canRetypeEnding(_ text: String) -> Bool {
+        !text.contains(where: \.isNewline)
+    }
+
     /// Point out words to check (D-817 test): a second engine hears the same audio after the words went in, so nothing
     /// waits. Only a "not", a number, a name or the first or last three words, heard differently, is shown.
     private func pointOutWords(_ text: String, audio: [Float], gen: Int) {
         riskSwap = nil
-        guard config.engine == "whisper", config.riskMarks == true, let (element, _) = Insert.focusedElement(), let typed = Insert.last?.text else { return }
+        // RiskyWords builds a replacement by joining words with spaces, losing any line breaks.
+        guard Self.canRetypeEnding(text), config.engine == "whisper", config.riskMarks == true,
+              let (element, _) = Insert.focusedElement(), let typed = Insert.last?.text, Self.canRetypeEnding(typed) else { return }
         Task { [weak self] in
             guard let self, let other = await self.engine.otherHearing(audio) else { return }
             // A newer dictation since: this one's check is dropped, so it can't mark or count the new one.
@@ -3761,7 +3772,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// ⌃⌥S: the last dictation out, the other hearing in, only while it is still the last thing typed.
     private func swapRisky() async {
-        guard session == nil, let r = riskSwap, r.gen == delivery else { hud.flash("Nothing to swap"); return }
+        guard session == nil, let r = riskSwap, r.gen == delivery,
+              Self.canRetypeEnding(r.typed), Self.canRetypeEnding(r.swapped) else { hud.flash("Nothing to swap"); return }
         // Only in the very box, and only when it can be read and still ends with what went in: never a blind delete.
         let typed = r.typed.trimmingCharacters(in: .whitespaces)
         guard let (now, _) = Insert.focusedElement(), CFEqual(now, r.element), let v = Insert.value(now),
