@@ -87,6 +87,15 @@ public enum TextShape {
         #"\b(?:i|we)[ \t]+(?:want|need|would like|have)[ \t]+to\b[^.!?;:]*(?:\?[ \t]+(?:[\p{L}’']+[ \t]+)?)?$"#,
         caseInsensitive: true
     )
+    private static let announcementTail = regex(
+        #"^[ \t]*(?:[.:\n]|(?:to|about|regarding|for)[ \t]+)"#, caseInsensitive: true
+    )
+    private static let presentedCount = regex(
+        #"(?:^|[.!?:;,\n])[ \t]*(?:here|there)[ \t]+are[ \t]+$"#, caseInsensitive: true
+    )
+    private static let inventoryTail = regex(
+        #"^[ \t]+(?:left|remaining|available|in stock|on hand)\b"#, caseInsensitive: true
+    )
     private static let declarationLead = regex(
         #"(?:^|[.!?:;,\n])[ \t]*(?:(?:i|we)[ \t]+(?:have(?:[ \t]+got)?|(?:want|need|have)[ \t]+to[ \t]+(?:make|cover))|(?:i|we)['’]ve[ \t]+got|(?:here|there)[ \t]+are)[ \t]+$"#,
         caseInsensitive: true
@@ -129,7 +138,7 @@ public enum TextShape {
     )
     // The period in a dotted meridiem can double as the sentence boundary.
     private static let afterClockSentence = regex(#"^[ \t]+(?:Bring|Meet|Call|Send|Use)[ \t]+\p{L}"#)
-    private static let transition = regex(#"\b(?:and[ \t]+then|but(?=[ \t]+(?:i|we|you)\b))[ \t]+"#, caseInsensitive: true)
+    private static let transition = regex(#"\band[ \t]+then[ \t]+|(?=\bbut[ \t]+(?:i|we|you)\b)"#, caseInsensitive: true)
     private static let reasonStart = regex(#"^so[ \t]+"#, caseInsensitive: true)
     private static let followUpStart = regex(#"^and[ \t]+"#, caseInsensitive: true)
     private static let requestStart = regex(
@@ -326,8 +335,12 @@ public enum TextShape {
             let prefix = trimmed(String(text[..<range.upperBound]))
             let body = trimmed(String(text[range.upperBound...]))
             let sentences = split(after: sentenceBreak, in: body)
-            let announced = isClauseStart(match, in: text) ||
-                !matches(declarationLead, in: String(text[..<range.lowerBound])).isEmpty
+            guard let nounRange = Range(match.range(at: 2), in: text) else { continue }
+            let titleTail = String(text[nounRange.upperBound..<range.upperBound])
+            let lead = String(text[..<range.lowerBound])
+            let announced = matches(inventoryTail, in: titleTail).isEmpty && (isClauseStart(match, in: text) ||
+                !matches(presentedCount, in: lead).isEmpty ||
+                (!matches(declarationLead, in: lead).isEmpty && !matches(announcementTail, in: titleTail).isEmpty))
             let asksForTwo = ["questions", "things"].contains(capture(2, from: match, in: text).lowercased()) &&
                 !matches(pairedRequestLead, in: String(text[..<range.lowerBound])).isEmpty
             if expected == 2, announced || asksForTwo, let first = sentences.first, first.last == "?" {

@@ -89,7 +89,7 @@ final class TextShapeTests: XCTestCase {
         check("Two things. Check the latch. See if it moves. And then empty the bin. Wash it.",
               "Two things.\n\n1. Check the latch. See if it moves.\n2. empty the bin. Wash it.")
         check("Two questions. Do I close the gate but I should leave the side entrance open? Please confirm.",
-              "Two questions.\n\n1. Do I close the gate\n2. I should leave the side entrance open?\n\nPlease confirm.")
+              "Two questions.\n\n1. Do I close the gate\n2. but I should leave the side entrance open?\n\nPlease confirm.")
         check("Three things: chalk and tape.")
         check("We have three things in the truck.")
     }
@@ -118,6 +118,11 @@ final class TextShapeTests: XCTestCase {
         for title in ["Dr.", "Mr.", "St.", "Prof.", "J."] {
             check("Two things for " + title + " Smith. Call him.")
         }
+        check("We fixed the two things you mentioned. Did you test it and then did you ship it?")
+        check("I read two questions online. Should I call him and then should I email him?")
+        check("We have two items left. Can you take one but you pay?")
+        check("Our team ranked, number one in sales. Their team, number two in sales.")
+        check("He finished, number one, and she finished, number two.")
         check("We have two points. Great game. See you Monday.")
         check("We sold two things. Did you see it but I missed it? Thanks.")
         check("Number one seed Kansas won. Number two seed Duke lost.")
