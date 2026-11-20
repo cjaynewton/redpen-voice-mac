@@ -458,3 +458,9 @@
 - The installed History reader requires a Boolean inserted field in every row. An uncertain result keeps that field for rollback and records uncertainty separately.
 - A removable volume can reject exclusive rename. The synthetic fallback fixture runs competing imports against an existing edited transcript. Meeting recovery also distinguishes an unreadable track from an empty track and salvages complete samples before a trailing byte.
 - The closed Writing bar hides routine detail. Its native offscreen checks now exercise the visible blocked-hold warning, its restoration, and the quit-timeout notice. Hardware reconnect during a meeting and a permanent Whisper or Tidy hang remain unverified.
+
+## 2026-11-20 [codex] D-1962 rewrite fallbacks and safe line breaks
+
+- Rewrite tries the guarded Apple tidy and shaping rules first. If the response is rejected, start over from the original dictation, apply Fillers.strip and TextShape, and check against the original again. If that fails, the caller keeps the exact raw text. Either accepted prose path may ask the on-device model once for sentence indices. Only verified whitespace changes are used.
+- Short multiline endings take the same single-paste route as longer ones. The synthetic editor checks that no typed key or Accessibility insert is attempted for the line breaks. A separate test pastes literal paragraphs into an offscreen native text view using a private pasteboard.
+- The private acceptance text stays outside Git. The runner prints sample IDs, the path taken and check results. Its optional local report is the place to see the actual text produced by the rules fallback.
