@@ -94,7 +94,7 @@ public enum TextShape {
     )
     // A verb-shaped word can be a noun at the start of an unpunctuated rank.
     private static let explicitNominalPredicate = regex(
-        #"^\p{L}+[ \t]+(?!(?:a|an|the|this|that|these|those|my|your|our|their|his|her|its|it|me|us|him|them|whether|if)\b)(?:[\p{L}\p{N}’-]+[ \t]+){1,3}(?:is|are|was|were|has|have|had|does|did|will|would|can|could|may|might|must|should|seems?|looks?|means?|needs?)\b"#,
+        #"^\p{L}+[ \t]+(?!(?:a|an|the|this|that|these|those|my|your|our|their|his|her|its|it|me|us|him|them|whether|if)\b)(?:[\p{L}\p{N}’-]+[ \t]+){0,3}(?:is|are|was|were|has|have|had|does|did|will|would|can|could|may|might|must|should|seems?|looks?|means?|needs?)\b"#,
         caseInsensitive: true
     )
     // "That" can also point to a noun. An overt subject provides evidence it introduces a clause.
@@ -163,9 +163,9 @@ public enum TextShape {
     private static let bulletPrefix = regex(#"(?m)^[ \t]*(?:[-*+•][ \t]+)+"#)
     private static let printedItem = regex(#"^([1-9][0-9]*)\.[ \t]+\S"#)
     private static let sentenceBreak = regex(#"[.!?]+(?=\s|$)"#)
-    private static let itemPunctuation = #"(?:[;\n]+|,[ \t]+(?:and[ \t]+|(?![ \t]|(?:and|but|for|nor|or|so|yet)\b)))"#
+    private static let itemPunctuation = #"(?:[;\n]+|,[ \t]+(?:and[ \t]+(?![ \t]|then\b)|(?![ \t]|(?:and|but|for|nor|or|so|yet)\b)))"#
     private static let punctuatedItems = regex(itemPunctuation, caseInsensitive: true)
-    private static let coordinatedItems = regex(itemPunctuation + #"|[ \t]+and[ \t]+"#, caseInsensitive: true)
+    private static let coordinatedItems = regex(itemPunctuation + #"|[ \t]+and[ \t]+(?![ \t]|then\b)"#, caseInsensitive: true)
     private static let weekdayValue = regex("^" + weekday + "$", caseInsensitive: true)
     private static let clockValue = regex("^" + timeValue + "$", caseInsensitive: true)
     private static let hourValue = regex("^(?:" + clockHour + "|" + numericHour + ")$", caseInsensitive: true)
@@ -513,7 +513,11 @@ public enum TextShape {
             // A spoken sequence can group context and follow-up sentences with each request.
             guard expected == 2 else { continue }
             let parts = split(on: sequenceTransition, in: body)
-            if parts.count == 2, parts.allSatisfy({
+            guard parts.count == 2 else { continue }
+            // With a generic count, “and then” inside one request only describes its sequence.
+            let startsNewSentence = parts[0].last.map { ".!?".contains($0) } == true
+            guard startsNewSentence || noun == "questions" || noun == "steps" else { continue }
+            if parts.allSatisfy({
                 split(after: sentenceBreak, in: $0).contains {
                     isIndependentItem($0) || !matches(requestStart, in: $0).isEmpty
                 }
@@ -543,7 +547,7 @@ public enum TextShape {
     }
 
     private static func parallelStatements(_ sentences: [String], noun: String, restarted: Bool) -> Bool {
-        guard restarted || noun == "reasons" || noun == "points" else { return false }
+        guard restarted || noun == "reasons" else { return false }
         let frames = sentences.compactMap { sentence in
             matches(statementFrame, in: sentence).first.map {
                 capture(0, from: $0, in: sentence).lowercased().replacingOccurrences(of: "’", with: "'")

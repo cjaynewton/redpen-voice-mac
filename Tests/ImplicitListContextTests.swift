@@ -41,6 +41,24 @@ final class ImplicitListContextTests: XCTestCase {
               "Two steps.\n\n1. Check the label\n2. close the box.")
     }
 
+    func testSequenceInASingleRequestAndScoreUpdatesStayInProse() {
+        for input in [
+            "We have two items. Can you take one and then can you pay?",
+            "There are two things. Can you take one and then can you pay?",
+            "We have two items. Do not take one and then do not pay.",
+            "We have two items: do not take one, and then do not pay.",
+            "We have two items. Check the total, and then pay the bill.",
+            "We have two points. We need one more. We need a win.",
+            "They have two points. They need three. They need a win.",
+        ] {
+            check(input, input)
+        }
+        check("Two questions. Can you take one and then can you pay?",
+              "Two questions.\n\n1. Can you take one\n2. can you pay?")
+        check("I have two points. Check the latch. Call the depot.",
+              "I have two points.\n\n1. Check the latch.\n2. Call the depot.")
+    }
+
     func testSequentialGroupsEachNeedARequest() {
         check("Two things. The gate is locked. Can you call the depot? And then the shed is open. I need you to check the latch.",
               "Two things.\n\n1. The gate is locked. Can you call the depot?\n2. the shed is open. I need you to check the latch.")

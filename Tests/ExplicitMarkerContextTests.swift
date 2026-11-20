@@ -16,6 +16,11 @@ final class ExplicitMarkerContextTests: XCTestCase {
     }
 
     func testUnpunctuatedNumberPrefixNeedsEvidenceOfAnItem() {
+        check("Number one pick was Smith. Number two pick was Jones.")
+        check("Number one stop is Toronto. Number two stop is Montreal.")
+        check("Number one test was cheap. Number two test was costly.")
+        check("Number one order was late. Number two order was early.")
+        check("Number one pick the parcel. Number two stop the truck.", "1. pick the parcel.\n2. stop the truck.")
         check("Number one use case is search. Number two use case is scheduling.")
         check("Number one call in the queue was delayed. Number two call in the queue was answered.")
         check("Number one order total was wrong. Number two order total was right.")
