@@ -282,23 +282,34 @@ enum Insert {
             let quiet = await quietAfterListener()
             return sameTarget() && quiet
         }
-        // The box won't say what it holds or where its cursor is (some Electron and terminal boxes). Nothing can be
-        // confirmed there, so the words are typed as keys, as a whole dictation always was before the confirmed ending.
-        guard let before, let found = range else {
-            Log.note("finish typing: the box can't be read, typing without a confirming read")
-            let ok = await text(words, joining: joining, while: guarded)
-            finishUncertain = unconfirmed || (!ok && typedSome)
-            if !ok { finishLeftNothing = !typedSome }
-            return ok
-        }
-        if found.length > 0 {
+        if let found = range, found.length > 0 {
             // Words you selected are never replaced (D-1603). The cursor goes to the end of the selection, read back.
-            guard await positionAfter(found, expected: before, in: element, while: { still() }) else {
+            guard let before, await positionAfter(found, expected: before, in: element, while: { still() }) else {
                 finishLeftNothing = true
                 Log.note("finish typing: text is selected and the cursor couldn't be moved past it, not typed"); return false
             }
             range = FinishInBox.caretPastSelection(found)
             Log.note("finish typing: text was selected, the words go in after the selection")
+        }
+        func pasteEnding() async -> Bool {
+            let result = await paste(words, shape: joining == nil ? .whole : .append,
+                                     while: { sameTarget() && quiet() })
+            finishLeftNothing = !result.posted
+            finishVerified = result.landed
+            finishUncertain = result.posted && !result.landed
+            return result.landed
+        }
+        // Submit the entire multiline string in one paste. Some editors handle a newline
+        // in a Unicode key event as a send even though the event has no Return key code.
+        if words.contains(where: \.isNewline) { return await pasteEnding() }
+        // The box won't say what it holds or where its cursor is (some Electron and terminal boxes). Nothing can be
+        // confirmed there, so the words are typed as keys, as a whole dictation always was before the confirmed ending.
+        guard let before, range != nil else {
+            Log.note("finish typing: the box can't be read, typing without a confirming read")
+            let ok = await text(words, joining: joining, while: guarded)
+            finishUncertain = unconfirmed || (!ok && typedSome)
+            if !ok { finishLeftNothing = !typedSome }
+            return ok
         }
         var sentEdit: ExpectedEdit?
         let ok = await text(words, joining: joining, confirmed: true, onExpectedEdit: { sentEdit = $0 }, while: guarded)
@@ -350,13 +361,7 @@ enum Insert {
            FinishInBox.mayPaste(before: before, first: first, settled: settled, range: range,
                                 currentRange: selectedRange(element), sameTarget: true) {
             Log.note("insert: finishing box unchanged, trying one paste")
-            let result = await paste(words, shape: joining == nil ? .whole : .append,
-                                     while: { sameTarget() && quiet() })
-            // A paste that went out and wasn't confirmed may still arrive: the box has to be checked.
-            finishLeftNothing = !result.posted
-            finishVerified = result.landed
-            finishUncertain = result.posted && !result.landed
-            return result.landed
+            return await pasteEnding()
         }
         // Your click or key stopped it, or the cursor moved, before any word arrived: once more where the cursor is.
         guard still(), FinishInBox.mayRetryAfterStop(before: before, first: first, settled: settled,

@@ -201,7 +201,7 @@ wiring_checks += [
     ("own temporary deletion is not mistaken for a send", "self.sameStartContext(start)" in block(app_source, "private func swapEnding(") and "!self.wasSent(start)" not in block(app_source, "private func swapEnding(") and "focusedStart(start, duringOwnEdit: true)" in block(app_source, "private func finishLongDrafts(")),
     ("take-back proves unique span and selected range", all(x in block(insert_source, "static func takeBack(_") for x in ["FinishInBox.span", "exactRange: owned", "selectedRange(el) == edit.range", "FinishInBox.exact(before, $0)"])),
     ("confirmation remembers any partial arrival", "observedInsertion = true" in block(insert_source, "private static func confirm(") and "!observedInsertion" in block(insert_source, "static func finishingText(")),
-    ("finishing insertion cannot erase a user selection", "if found.length > 0" in block(insert_source, "static func finishingText(") and "positionAfter(found, expected: before" in block(insert_source, "static func finishingText(")),
+    ("finishing insertion cannot erase a user selection", "if let found = range, found.length > 0" in block(insert_source, "static func finishingText(") and "positionAfter(found, expected: before" in block(insert_source, "static func finishingText(")),
     ("paste notice has no timer", "hud.show(text, level: false)" in block(app_source, "private func keepForPaste(") and "asyncAfter" not in block(app_source, "private func keepForPaste(")),
     ("paste notice dismisses on input and new recording", "dismissPasteNotice()" in begin and "dismissPasteNotice()" in block(app_source, "private func escapePressed(") and block(app_source, "private func installWatches()").count("dismissPasteNotice()") == 3),
     ("Fn companion never marks starting box edited", "DraftInput.isTalkKey(Int(e.keyCode)" in block(app_source, "private func installWatches()") and "code == 179" in block(hold_source, "private func key(")),
@@ -572,6 +572,13 @@ final class Calls: @unchecked Sendable {
         Insert.reset("old")
         let typed = await Insert.finishingText(" complete", while: { true })
         check("finishing adapter landed typing never pastes", typed && Insert.pasteCalls == 0 && Insert.box == "old complete")
+        Insert.reset("old "); Insert.axCalls = 0
+        let multiline = "First line.\n\nSecond line."
+        let formatted = await Insert.finishingText(multiline, while: { true })
+        check("one multiline paste, no typed key or AX insert",
+              formatted && Insert.finishVerified && Insert.box == "old " + multiline &&
+              Insert.pasteCalls == 1 && Insert.typed.isEmpty && Insert.axCalls == 0)
+
         Insert.reset("old")
         Insert.cursorOverride = NSRange(location: 0, length: 3)
         let selection = await Insert.finishingText(" complete", while: { true })
