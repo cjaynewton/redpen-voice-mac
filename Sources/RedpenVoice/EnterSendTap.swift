@@ -151,10 +151,10 @@ final class EnterSendTap: @unchecked Sendable {
             }
             // The cap, on the main thread so it waits for any typing Voice is doing; the backstop if that thread stalls.
             DispatchQueue.main.asyncAfter(deadline: .now() + EnterSend.cap) { [self] in
-                send(id, why: "the 5 s cap") { $0.capReached(id: id, now: Self.now) }
+                drop(id, why: "the 5 s cap") { $0.dropAtDeadline(id: id, now: Self.now) }
             }
             queue.asyncAfter(deadline: .now() + EnterSend.cap + EnterSend.backstop) { [self] in
-                send(id, why: "the backstop, Voice was busy") { $0.capReached(id: id, now: Self.now) }
+                drop(id, why: "the backstop, Voice was busy") { $0.dropAtDeadline(id: id, now: Self.now) }
             }
             return true
         case .sendNow(let id):

@@ -1152,7 +1152,7 @@ do {
     var enter = EnterSend()
     enter.arm(now: 10)
     check("endingPrefix.EnterHeldForCheckedWords", enter.keyDown(code: 36, flags: 0, own: false, repeated: false, now: 10) == .hold(id: 1))
-    check("endingPrefix.readyCacheDoesNotReleaseEnter", enter.isWaiting && enter.capReached(id: 1, now: 10.1) == nil)
+    check("endingPrefix.readyCacheDoesNotReleaseEnter", enter.isWaiting && !enter.dropAtDeadline(id: 1, now: 10.1))
     check("endingPrefix.confirmedDeliveryReleasesEnterOnce", enter.release(id: 1) == 36 && enter.release(id: 1) == nil)
 }
 
@@ -1429,12 +1429,12 @@ do {
         check("enter.secondEnterSendsNow", r.keyDown(code: 36, flags: 0, own: false, repeated: false, now: 11) == .sendNow(id: 1))
         check("enter.secondEnterUpSwallowed", r.keyUp(code: 36, own: false) == .swallow)
         check("enter.releaseOnce", r.release(id: 1) == 36 && r.release(id: 1) == nil)
-        check("enter.capAfterReleaseNothing", r.capReached(id: 1, now: 20) == nil)
-        // A fresh press waits for its words, then the 5 s cap sends it if they never come.
+        check("enter.capAfterReleaseNothing", !r.dropAtDeadline(id: 1, now: 20))
+        // A fresh press waits for its words, then the 5 s cap drops it if they never come.
         r.arm(now: 30)
         check("enter.nextPressNewID", r.keyDown(code: 76, flags: 0, own: false, repeated: false, now: 30.1) == .hold(id: 2))
-        check("enter.capNotEarly", r.capReached(id: 2, now: 33) == nil)
-        check("enter.capAtFiveSendsSameKey", r.capReached(id: 2, now: 35.1) == 76)
+        check("enter.capNotEarly", !r.dropAtDeadline(id: 2, now: 33))
+        check("enter.shortDeadlineDrops", r.dropAtDeadline(id: 2, now: 35.1))
         check("enter.releaseAfterCapNothing", r.release(id: 2) == nil)
         // An ending arms for its whole length; a renewal never shortens it.
         r.arm(now: 60, for: E.endingArmLength); r.arm(now: 61)
@@ -1483,9 +1483,9 @@ do {
         r.arm(now: 100)
         check("long.enterHolds", r.keyDown(code: 36, flags: 0, own: false, repeated: false, now: 100.1) == .hold(id: 1))
         check("long.enterWaitLonger", r.waitLonger(id: 1, now: 100.2))
-        check("long.enterCapDoesNotSend", r.capReached(id: 1, now: 105.2) == nil && r.capReached(id: 1, now: 116) == nil)
+        check("long.enterCapDoesNotSend", !r.dropAtDeadline(id: 1, now: 105.2) && !r.dropAtDeadline(id: 1, now: 116))
         check("long.enterNotDroppedEarly", !r.dropAtDeadline(id: 1, now: 130))
-        check("long.enterCapNeverSendsLong", r.capReached(id: 1, now: 200) == nil)
+        check("long.enterStillWaiting", r.isWaiting)
         check("long.enterDroppedAtMinute", r.dropAtDeadline(id: 1, now: 160.3))
         check("long.enterDroppedOnce", !r.dropAtDeadline(id: 1, now: 170) && r.release(id: 1) == nil && !r.drop(id: 1))
         check("long.enterUpStillSwallowed", r.keyUp(code: 36, own: false) == .swallow)
@@ -1501,11 +1501,11 @@ do {
         check("long.enterYourSecondEnterSends", r.keyDown(code: 36, flags: 0, own: false, repeated: false, now: 401) == .sendNow(id: 3))
         check("long.enterReleaseSends", r.release(id: 3) == 36 && !r.dropAtDeadline(id: 3, now: 500))
         check("long.waitLongerOnlyWaiting", !r.waitLonger(id: 3, now: 402) && !r.waitLonger(id: 9, now: 402))
-        // A short dictation is untouched: the 5 s cap still sends.
+        // A short dictation expires at its own 5 s cap.
         _ = r.keyUp(code: 36, own: false); _ = r.keyUp(code: 36, own: false)
         r.arm(now: 600)
         check("long.shortStillCaps", r.keyDown(code: 36, flags: 0, own: false, repeated: false, now: 600.1) == .hold(id: 4)
-              && !r.dropAtDeadline(id: 4, now: 700) && r.capReached(id: 4, now: 605.2) == 36)
+              && r.dropAtDeadline(id: 4, now: 605.2) && r.release(id: 4) == nil)
 
         // The one paste confirms as typing does, allowing for the box's own spacing; Paste last stays exact.
         let loose = PasteEvidence(before: "Plan. Fix", range: NSRange(location: 9, length: 0), text: " the bar  now.", loose: true)

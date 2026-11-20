@@ -125,21 +125,24 @@ enum MeetingNotes {
     static func read(_ h: FileHandle, from offset: Int, count: Int) throws -> [Float] {
         try h.seek(toOffset: UInt64(offset * 2))
         guard let d = try h.read(upToCount: count * 2), !d.isEmpty else { return [] }
+        guard d.count.isMultiple(of: 2) else { throw CocoaError(.fileReadCorruptFile) }
         return d.withUnsafeBytes { raw in raw.bindMemory(to: Int16.self).map { Float(Int16(littleEndian: $0)) / 32768 } }
     }
 
     /// One track as timed lines, in seconds from the meeting's start. `done` hears seconds finished.
     static func transcribe(_ track: URL, offset: Double, engine: Transcriber, config: Config, limit: Double? = nil, done: (Double) -> Void) async throws -> (lines: [MeetingSegment], peak: Float) {
-        guard let h = try? FileHandle(forReadingFrom: track) else { return ([], 0) }
+        let h = try FileHandle(forReadingFrom: track)
         defer { try? h.close() }
         let rate = MeetingManifest.rate
-        let saved = MeetingManifest.samples(bytes: Int((try? h.seekToEnd()) ?? 0))
+        let bytes = try h.seekToEnd()
+        guard bytes.isMultiple(of: 2), let count = Int(exactly: bytes) else { throw CocoaError(.fileReadCorruptFile) }
+        let saved = MeetingManifest.samples(bytes: count)
         let total = limit.map { min(saved, max(0, Int($0 * Double(rate)))) } ?? saved
         let piece = Int(pieceSeconds * Double(rate)), search = Int(searchSeconds * Double(rate))
         var at = 0, out: [MeetingSegment] = [], loudest: Float = 0
         while at < total {
             let chunk = try read(h, from: at, count: min(total - at, piece + search))
-            guard !chunk.isEmpty else { break }
+            guard !chunk.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
             let end = at + chunk.count >= total ? chunk.count : Meeting.cutPoint(chunk, target: piece, search: search)
             let audio = Array(chunk[0..<max(1, end)])
             // A stretch where nothing at all was heard (a muted mic, a silent call) is skipped: no engine time, and

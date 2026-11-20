@@ -2,7 +2,7 @@ import Foundation
 
 /// Event-timed talk gestures. Hardware state is used only to recover missing releases.
 public struct TalkKeyState {
-    public enum Action: Equatable { case begin, resume, pendingTap, confirmHold, end, cancel, handsFree }
+    public enum Action: Equatable { case blocked, begin, resume, pendingTap, confirmHold, end, cancel, handsFree }
     public enum CancelReason { case otherKey, tapTimeout, startFailure }
     public private(set) var cancelReason = CancelReason.otherKey
     public private(set) var confirmed = false
@@ -20,6 +20,8 @@ public struct TalkKeyState {
     private var lastTap: (key: Int, at: Double)?
     private var secondTap = false
     private var swallowed = false
+    private var blockedHold = false
+    private var warned = false
     private var guardedUntil = 0.0
     public var pendingTapUntil: Double? { lastTap.map { $0.at + Self.tapGap } }
     public func canPauseMedia(at now: Double) -> Bool {
@@ -58,6 +60,7 @@ public struct TalkKeyState {
                 let hadPendingTap = lastTap != nil
                 swallowed = true; lastTap = nil; secondTap = false
                 if hadPendingTap { cancelReason = .tapTimeout; return .cancel }
+                blockedHold = !canBegin; warned = false
                 return nil
             }
             secondTap = continuing
@@ -74,6 +77,10 @@ public struct TalkKeyState {
         defer { if !active && !handsFree { owner = nil } }
         if swallowed {
             swallowed = false
+            if blockedHold {
+                blockedHold = false
+                if !quick, now - pressedAt >= Self.tapLength { return warned ? nil : .blocked }
+            }
             guardedUntil = max(guardedUntil, now + Self.stopGuard)
             return nil
         }
@@ -102,6 +109,10 @@ public struct TalkKeyState {
 
     /// Timers cannot turn an already-released tap into a hold. The event-time release still classifies it.
     public mutating func confirmHold(hardwareDown: Bool, at now: Double) -> Action? {
+        if blockedHold, held, hardwareDown, !warned, now - pressedAt >= Self.tapLength {
+            warned = true
+            return .blocked
+        }
         guard held, active, !confirmed, hardwareDown, now - pressedAt >= Self.tapLength else { return nil }
         confirmed = true
         return .confirmHold
@@ -136,6 +147,7 @@ public struct TalkKeyState {
 
     public mutating func otherKey(at time: Double? = nil) -> Action? {
         if let time { noteKeyDown(talkKey: false, at: time) }
+        blockedHold = false
         guard !handsFree, (held && active) || lastTap != nil else { return nil }
         active = false; confirmed = false; lastTap = nil; secondTap = false; cancelReason = .otherKey
         return .cancel

@@ -18,6 +18,7 @@ final class HoldKey {
     var doubleTap = true
     var onDown: () -> Bool = { false }
     var canBegin: () -> Bool = { true }
+    var onBlocked: () -> Void = {}
     var onUp: () -> Void = {}
     var onCancel: (TalkKeyState.CancelReason) -> Void = { _ in }
     var onConfirm: () -> Void = {}
@@ -255,6 +256,7 @@ final class HoldKey {
     private func apply(_ action: TalkKeyState.Action?) {
         defer { updateReleaseTimer() }
         switch action {
+        case .blocked: onBlocked()
         case .begin:
             pendingWork?.cancel()
             if !onDown() { state.rejectBegin() }

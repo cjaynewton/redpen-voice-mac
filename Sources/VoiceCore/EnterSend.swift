@@ -6,11 +6,11 @@ import Foundation
 /// the checked ending came, so the last words were missing (D-965 log), and later typed again elsewhere (D-998).
 ///
 /// The rules only, no event tap: which key presses Voice holds, and when a held press goes out. Exactly one Enter goes
-/// out for each held press, when the words are in or at `cap`, whichever is first.
+/// out only after delivery or an explicit second press. Expired presses are dropped.
 public struct EnterSend: Sendable {
     /// Return, and the Enter key on a number pad or Fn+Return.
     public static let keyCodes: Set<Int> = [36, 76]
-    /// The longest a held Enter waits. Then it goes out with what's there and ⌃⌥V has the rest.
+    /// The longest a held Enter waits. Then it expires without sending.
     public static let cap: Double = 5
     /// After the words land, a moment for the app to take them in before the Enter (chat apps read their box on Enter).
     public static let settle: Double = 0.15
@@ -19,7 +19,7 @@ public struct EnterSend: Sendable {
     public static let armLength: Double = 3
     /// While the words are on their way, one arming covers the whole ending, which can keep Voice busy for seconds.
     public static let endingArmLength: Double = 20
-    /// If Voice stalls, a held Enter still goes out this long after the cap, sent by the tap itself.
+    /// If Voice stalls, the tap also expires the press on its own queue.
     public static let backstop: Double = 10
 
     /// The modifier flags, as plain bits (CGEventFlags raw values) so this stays testable without CoreGraphics.
@@ -99,14 +99,6 @@ public struct EnterSend: Sendable {
         return w.code
     }
 
-    /// The cap: the key to send when this press is still waiting at its deadline. A long talk's press is never sent
-    /// at its deadline; `dropAtDeadline` takes it.
-    public mutating func capReached(id: Int, now: Double) -> Int? {
-        guard let w = waiting, w.id == id, !w.long, now >= w.deadline - 0.001 else { return nil }
-        waiting = nil
-        return w.code
-    }
-
     /// A long talk (D-1023): this press waits `length` from now instead of the cap. A message missing words is worse
     /// than pressing Enter again, so if they never all go in, the press is dropped. A second Enter still sends at once.
     public mutating func waitLonger(id: Int, now: Double, for length: Double = LongTalk.enterWait) -> Bool {
@@ -124,7 +116,7 @@ public struct EnterSend: Sendable {
 
     /// A long talk's deadline: the press goes, unsent. True when it was still waiting.
     public mutating func dropAtDeadline(id: Int, now: Double) -> Bool {
-        guard let w = waiting, w.id == id, w.long, now >= w.deadline - 0.001 else { return false }
+        guard let w = waiting, w.id == id, now >= w.deadline - 0.001 else { return false }
         waiting = nil
         return true
     }

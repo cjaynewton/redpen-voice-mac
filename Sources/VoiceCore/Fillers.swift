@@ -3,7 +3,7 @@ import Foundation
 /// Takes out sounds that are not words: "um", "uh", "erm", "hmm". Nothing else is touched, so the meaning cannot
 /// change. "Like", "you know" and repeated words stay, because sometimes they mean something ("I like it").
 public enum Fillers {
-    static let sounds: Set<String> = ["um", "umm", "ummm", "uh", "uhh", "uhm", "uhmm", "erm", "er", "hmm", "hmmm", "mm", "mmm"]
+    static let sounds: Set<String> = ["um", "umm", "ummm", "uh", "uhh", "uhm", "uhmm", "erm", "hmm", "hmmm", "mmm"]
 
     public static func strip(_ text: String) -> String {
         var out: [String] = []

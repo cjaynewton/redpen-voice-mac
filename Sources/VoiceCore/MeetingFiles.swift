@@ -51,6 +51,25 @@ public enum MeetingFiles {
         try setMode(0o600, at: file)
     }
 
+    /// Publish a complete transcript under the first available name. A concurrent writer
+    /// can win a name between attempts, so the move itself must refuse replacement.
+    public static func saveNewTranscript(_ text: String, preferred: URL) throws -> URL {
+        let folder = preferred.deletingLastPathComponent()
+        let scratch = try self.scratch(in: folder)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let temp = scratch.appendingPathComponent("transcript.txt")
+        try save(Data(text.utf8), to: temp)
+        let stem = preferred.deletingPathExtension().lastPathComponent
+        var index = 1
+        while true {
+            let file = index == 1 ? preferred : folder.appendingPathComponent("\(stem) \(index).txt")
+            if renamex_np(temp.path, file.path, UInt32(RENAME_EXCL)) == 0 { return file }
+            let error = errno
+            guard error == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO) }
+            index += 1
+        }
+    }
+
     public static func save(_ data: Data, to file: URL) throws {
         let fm = FileManager.default
         let temp = file.deletingLastPathComponent().appendingPathComponent("." + UUID().uuidString + ".tmp")

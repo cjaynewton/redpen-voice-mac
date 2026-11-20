@@ -19,6 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The held Enter and the dictation it waits for.
     private var enterWait: (id: Int, gen: Int, long: Bool)?
     private var lastEndingGen = 0
+    private var lastEndingDelivered = false
     /// The newest ending is a long talk's (D-1023), and how long it ran, for an Enter pressed after you stopped.
     private var lastEndingLong: (long: Bool, seconds: Double) = (false, 0)
     private var enterArmTimer: Timer?
@@ -646,9 +647,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         keys.onHandsFree = { [weak self] in self?.handsFreeOn() }
         keys.canBegin = { [weak self] in
             guard let self else { return false }
-            return !self.busy && self.session == nil && self.writing == 0 && self.testFile == nil
+            return !self.quitting && !self.busy && self.session == nil && self.writing == 0 && self.testFile == nil
         }
         keys.onDown = { [weak self] in self?.begin(); return self?.pendingStart != nil || self?.session != nil }
+        keys.onBlocked = { [weak self] in
+            self?.hud.flash("That hold didn’t record. Release the key and try again.", for: 3)
+        }
         keys.onUp = { [weak self] in self?.end() }
         keys.onCancel = { [weak self] reason in self?.cancel(reason: reason) }
         keys.onConfirm = { [weak self] in self?.confirmStart() }
@@ -829,14 +833,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // A meeting being recorded is closed off on disk; the next launch offers to write its notes.
         liveWords.stop()
         if let m = meeting { _ = m.stop(); meeting = nil; Log.note("meeting: quit mid-meeting, the recording is kept for the next launch") }
-        guard session != nil else {
-            // Words still being written are dropped on quit; the video they paused is put back.
+        guard session != nil || pendingStart != nil || writing > 0 else {
             if pausedMedia || browserTakeover != nil || browserResume != nil { releaseMediaOnQuit() }
             return .terminateNow
         }
         Log.note("quit asked mid-dictation, finishing first")
         quitting = true
-        end()
+        if session != nil || pendingStart != nil { end() }
         return .terminateLater
     }
     private var quitting = false
@@ -1020,7 +1023,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if waitingText != nil { stopWaiting(); Log.note("insert: new press, the waiting words stay for paste") }
         if let w = capture.previousEnterWait {
             capture.previousEnterWait = nil
-            if w.long { enterTap.drop(w.id, why: "a new press began") } else { enterTap.release(w.id, why: "a new press began") }
+            enterTap.drop(w.id, why: "a new press began")
         }
         fixWatch.finish()
         let (s, module) = engine.session(config)
@@ -1475,6 +1478,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         StartTrace.note(.cancelled, gesture: keys.gestureID, capture: keys.captureID, value: 3)
         keys.discard()
         cancel(reason: .startFailure)
+        if quitting, writing == 0, session == nil { NSApp.reply(toApplicationShouldTerminate: true) }
         hud.flash(message)
     }
 
@@ -1545,20 +1549,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             hud.writing(long ? LongTalk.sendingNote(seconds: lastEndingLong.seconds) : EnterSend.waitingNote)
         } else {
             // The ending may have just finished: the same moment for the app to take the words in.
-            enterTap.release(id, after: EnterSend.settle, why: "nothing on its way")
+            if lastEndingDelivered { enterTap.release(id, after: EnterSend.settle, why: "words already in") }
+            else { enterTap.drop(id, why: "delivery was not confirmed") }
         }
     }
 
     /// The dictation's ending is done: the held Enter goes, after a moment for the app when the words went in.
     private func finishEnter(gen: Int, wordsIn: Bool) {
+        if gen == lastEndingGen { lastEndingDelivered = wordsIn }
         guard let w = enterWait, w.gen == gen else { return }
         enterWait = nil
         // A long talk whose words didn't all go in: the box may hold only part of them, so Enter isn't sent (D-1023).
         // The ending's own message says what happened.
-        if w.long, !wordsIn { enterTap.drop(w.id, why: "not every word went in"); return }
+        if !wordsIn { enterTap.drop(w.id, why: "not every word went in"); return }
         // Words in close to the minute: the deadline moves, so the moment for the app can't lose the Enter.
         if w.long { enterTap.waitLonger(w.id) }
-        enterTap.release(w.id, after: wordsIn ? EnterSend.settle : 0, why: wordsIn ? "words in" : "words not typed here")
+        enterTap.release(w.id, after: EnterSend.settle, why: "words in")
     }
 
     /// A long talk's held Enter was dropped, not sent: the bar says so, and ⌃⌥V has the words.
@@ -3173,6 +3179,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let targetUncertain = startTargetUncertain
         writing += 1
         lastEndingGen = gen
+        lastEndingDelivered = false
         lastEndingLong = (long, seconds)
         refreshEnterArm()
         let releasedAt = Date()
@@ -3233,6 +3240,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                     var newer = self.delivery != gen || self.enterRevision != endingEnterRevision
                     var inserted = false
+                    var deliveryVerified = true
                     // Where the words go is decided now, at the end (D-965): the box the cursor is in, whichever app.
                     // `whole`: the whole checked dictation goes there; `takeBack` then takes this dictation's typed words
                     // back out of the box you started in, once the words are in or waiting.
@@ -3381,7 +3389,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                 // Take back can't remove the pieces typed live together with this paste: nothing rather than half.
                                 if appended { Insert.forgetLast() }
                             }
-                            else { inserted = await Insert.finishingText(rest, joining: appended ? gen : nil, while: typing) }
+                            else {
+                                inserted = await Insert.finishingText(rest, joining: appended ? gen : nil, while: typing)
+                                deliveryVerified = Insert.finishVerified
+                            }
                             newer = self.delivery != gen || self.enterRevision != endingEnterRevision
                             // The words were seen where you are: only now do the typed words leave the first box.
                             if inserted, !Insert.unconfirmed, let takeBack { earlyWordsStayed = !(await takeBack()) }
@@ -3432,14 +3443,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                                      keep: self.config.historyKeep ?? "all")
                     }
                     // A long talk whose last words didn't come through hasn't every word in (D-1023).
-                    self.finishEnter(gen: gen, wordsIn: inserted && !(long && s.endingLost))
+                    self.finishEnter(gen: gen, wordsIn: inserted && deliveryVerified && !s.endingLost && !newer && !text.isEmpty)
                     self.writing -= 1
                     self.refreshEnterArm()
                     self.resumeMedia()
                     Log.note("dictation \(Log.int(seconds))s, \(raw.split(separator: " ").count) words, write \(Log.ms(Date().timeIntervalSince(t0)))ms, engine \(engineMs)ms, key up to done \(Log.ms(Date().timeIntervalSince(releasedAt)))ms, into \(app), inserted \(inserted)")
                     self.refreshMenu()
                     if !newer, !text.isEmpty, !s.endingLost { self.scheduleWordSuggestion(gen: gen) }
-                    if self.quitting { NSApp.reply(toApplicationShouldTerminate: true) }
+                    if self.quitting, self.writing == 0, self.session == nil, self.pendingStart == nil { NSApp.reply(toApplicationShouldTerminate: true) }
                 }.value
                 if !retryTap { break }
             }
@@ -3703,7 +3714,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if !FileManager.default.isWritableFile(atPath: out.deletingLastPathComponent().path) {
                     out = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop").appendingPathComponent(name)
                 }
-                try text.write(to: out, atomically: true, encoding: .utf8)
+                out = try MeetingFiles.saveNewTranscript(text, preferred: out)
                 if audio != url { try? FileManager.default.removeItem(at: audio) }
                 self.hud.flash("Saved \(text.split(separator: " ").count) words", ok: true, for: 2)
                 NSWorkspace.shared.open(out)
@@ -3746,14 +3757,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         meetingBar.onLiveWords = { [weak self] in self?.toggleLiveWords() }
         liveWords.onClose = { [weak self] in self?.setLiveWords(false) }
         meetingBar.onAllow = { SystemSettingsLink.systemAudio.open { NSWorkspace.shared.open($0) } }
-        meetingBar.onBetter = { [weak self] h in self?.betterSummary(with: h) }
+        meetingBar.onBetter = { [weak self] h, file in self?.betterSummary(with: h, file: file) }
     }
 
     /// Better summary (D-956), from the bar after the notes are saved. The first time for each company, it says
     /// plainly where the transcript goes and waits for a yes. Nothing is sent before that click.
     /// `h` is the helper the button named, whatever Settings says by the time it's clicked.
-    private func betterSummary(with h: String) {
-        guard let file = lastNotes else { meetingBar.hide(); return }
+    private func betterSummary(with h: String, file: URL) {
         let who = BetterSummary.name(h), company = BetterSummary.company(h)
         let command = h == "command" ? config.betterSummaryCommand : nil
         let key = BetterSummary.agreement(h, command: command)
@@ -4085,7 +4095,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         self.meetingBar.finish("Notes written by Claude", ok: true)
                     // A better summary is offered only when chosen in Settings and something was heard.
                     } else if let h = self.config.betterSummaryWith, BetterSummary.canOffer(h, command: self.config.betterSummaryCommand),
-                       r.meLines + r.othersLines > 0, r.summary != "skipped" { self.meetingBar.offer(h) }
+                       r.meLines + r.othersLines > 0, r.summary != "skipped" { self.meetingBar.offer(h, file: r.file) }
                     else { self.meetingBar.finish("Notes saved", ok: true) }
                 }
                 // Never over a meeting being recorded: the file waits in the folder.
