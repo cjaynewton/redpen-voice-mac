@@ -57,19 +57,66 @@ public enum TextShape {
         restartCue + #"\b[ \t]*[.,;:]?[ \t]*(?:actually[ \t]*,?[ \t]+)?("# +
         cardinal + #")[ \t]+("# + listNoun + #"s)\b"#, caseInsensitive: true
     )
+    private static let greetingAbbreviation =
+        #"(?i:mr|mrs|ms|mx|dr|prof|rev|fr|sr|br|st|capt|lt|sgt|maj|col|gen|cmdr|pres|gov|sen|rep|hon|supt|atty|jr)\."# +
+        #"|(?:\p{Lu}\.)+"#
+    private static let greetingName = "(?:(?:" + greetingAbbreviation + #")[ \t]+)*(?!(?:"# +
+        greetingAbbreviation + #"))\p{Lu}[\p{L}’'\p{M}-]*"#
     private static let greetingPattern = regex(
-        #"^(?i:hi|hey|hello|dear)(?:,)?[ \t]+(\p{Lu}[\p{L}’'\p{M}-]*(?:[ \t]+\p{Lu}[\p{L}’'\p{M}-]*){0,2})([!,:?]|\.(?!\.))(?=\s|$)"#
+        #"^(?i:hi|hey|hello|dear),?[ \t]+"# + greetingName +
+        #"(?:[ \t]+"# + greetingName + #"){0,2}(?:[!,:?]|\.(?!\.))(?=\s|$)"#
     )
     private static let ordinal = "(?:" + ordinals.joined(separator: "|") + ")"
     private static let explicitMarker = regex(
         #"\b(?:number[ \t]+("# + cardinal + #")(?![\p{L}\p{N}’'/-]|[.,:][0-9]|[ \t]+(?:hundred|thousand|million|billion)\b)|("# +
         ordinal + #")(?:[ \t]+one)?(?=[ \t]*[,:;])|(?:(?:and|to)[ \t]+)?the[ \t]+("# +
-        ordinal + #")[ \t]+(?:one|"# + listNoun + #")\b(?:(?:[ \t]+is[ \t]+that)\b|(?=[ \t]*[,:;])))[ \t]*[.,:;]?"#,
+        ordinal + #")[ \t]+(?:one|"# + listNoun + #")\b(?:([ \t]+is[ \t]+that)\b|(?=[ \t]*[,:;])))[ \t]*([.,:;])?"#,
+        caseInsensitive: true
+    )
+    private static let explicitIntroduction = regex(
+        #"(?:^|(?<=[.!?])[ \t]+)(?:(?:(?:here are|i have|we have|i want to cover|we want to cover)[ \t]+)?("# +
+        cardinal + #")[ \t]+"# + listNoun + #"s(?:[ \t]+(?:to|about|regarding|for)[ \t]+[^.!?:;\n]+)?[.:]|"# +
+        #"(?:plan|checklist|action items|next steps|questions|instructions|shopping list|to-do list)[ \t]*:)"#,
+        caseInsensitive: true
+    )
+    private static let instructionVerbs = "add|ask|bring|buy|call|check|choose|close|collect|confirm|do|email|empty|find|finish|gather|get|go|keep|leave|make|melt|move|open|order|pack|pick|print|read|remove|review|run|save|send|set|ship|start|stop|take|test|use|verify|write"
+    private static let explicitCommand = regex(
+        #"^(?:(?:and|then|please)[ \t]+)*(?:"# + instructionVerbs + #"|attach|copy|meet|oil|remember|tell|wash)[ \t]+[\p{L}\p{N}]"#,
+        caseInsensitive: true
+    )
+    private static let explicitQuestion = regex(
+        #"^(?:how|what|when|where|which|who|whom|whose|why|am|are|is|was|were|can|could|will|would|do|does|did|have|has|had|may|might|must|shall|should)\b"#,
+        caseInsensitive: true
+    )
+    private static let rankQuestion = regex(
+        #"^(?:(?:what|which)[ \t]+(?:place|position|rank|ranking|seed|spot)\b|(?:how|where)\b.*\b(?:rank|place|finish|end up|come in)(?:[ \t]+in\b[^?]*)?[ \t]*\?$)"#,
+        caseInsensitive: true
+    )
+    // A verb-shaped word can be a noun at the start of an unpunctuated rank.
+    private static let explicitNominalPredicate = regex(
+        #"^\p{L}+[ \t]+(?!(?:a|an|the|this|that|these|those|my|your|our|their|his|her|its|it|me|us|him|them|whether|if)\b)(?:[\p{L}\p{N}’-]+[ \t]+){1,3}(?:is|are|was|were|has|have|had|does|did|will|would|can|could|may|might|must|should|seems?|looks?|means?|needs?)\b"#,
+        caseInsensitive: true
+    )
+    // "That" can also point to a noun. An overt subject provides evidence it introduces a clause.
+    private static let explicitClauseSubject = regex(
+        #"^(?:i|we|you|he|she|it|they|there|a|an|the|this|that|these|those|my|your|his|her|its|our|their)[ \t]+\p{L}"#,
+        caseInsensitive: true
+    )
+    private static let explicitConditionalRequest = regex(
+        #"^and\b(?=[^.!?]*\b(?:if|when|once|unless|after|before)\b)[^.!?]*\b(?:i|we|you)(?:[ \t]+(?:(?:can|could|should|must|will|would)[ \t]+|(?:need|want|have|would like)[ \t]+to[ \t]+)|['’]d[ \t]+like[ \t]+to[ \t]+)\p{L}"#,
+        caseInsensitive: true
+    )
+    private static let embeddedQuestion = regex(
+        #"\b(?:how|what|which|where)\b[^.!?;\n]*?\b(?:i|we|you|he|she|it|they|there)\b(?:['’](?:m|re|s|ve|ll|d)\b|[\h,\p{Pd}]+\p{L})"#,
+        caseInsensitive: true
+    )
+    private static let embeddedRankQuestion = regex(
+        #"\b(?:(?:what|which)[ \t]+(?:place|position|rank|ranking|seed|spot)\b|(?:how|where)\b[^.!?;]*\b(?:rank(?:s|ed)?|plac(?:e|es|ed)|finish(?:es|ed)?|end(?:ed)? up|(?:came|come) in)(?:[ \t]+in\b[^.!?;]*)?[.!?]?$)"#,
         caseInsensitive: true
     )
     // Decimal and clock punctuation can occur inside a declaration.
     private static let declaration = regex(
-        #"\b("# + cardinal + #")[ \t]+("# + listNoun + #"s)\b"# +
+        #"(?<![\p{L}\p{N}.,:/+−-])\b("# + cardinal + #")[ \t]+("# + listNoun + #"s)\b"# +
         #"(?:[^.!?;:\n]|[.:](?=[0-9])|(?<=\b[ap])\.(?=m\.)|(?<=\b[ap]\.m)\.)*?"# +
         #"(?:(?<!\b[ap]\.m)\.(?=\s|$)|(?<=\b[ap]\.m)\.(?=[ \t]*(?-i:\p{Lu})|\n|$)|:(?![0-9])|\n)"#,
         caseInsensitive: true
@@ -79,31 +126,46 @@ public enum TextShape {
     private static let ambiguousPeriod = regex(
         #"\b(?i:mr|mrs|ms|dr|prof|sr|jr|st|vs|etc|inc|ltd|dept|mt|capt|gen|rev|sen|rep|gov|ave|blvd|e\.g|i\.e|[a-z]|(?:[a-z]\.)+[a-z])\.[ \t]+(?=\p{Lu})"#
     )
-    private static let itemAction = regex(
-        #"^(?:add|ask|bring|buy|call|check|choose|close|collect|confirm|do|email|finish|find|gather|get|go|keep|leave|make|melt|open|order|pack|pick|please|print|read|review|run|save|send|set|ship|start|stop|take|test|use|verify|write|i|we|you)\b"#,
-        caseInsensitive: true
-    )
-    private static let pairedRequestLead = regex(
-        #"\b(?:i|we)[ \t]+(?:want|need|would like|have)[ \t]+to\b[^.!?;:]*(?:\?[ \t]+(?:[\p{L}’']+[ \t]+)?)?$"#,
+    private static let declarationBoundary = #"(?:^|[.!?:;\n])[ \t]*"#
+    private static let declarationLead = regex(
+        declarationBoundary +
+        #"(?:(?:(?:i|we)[ \t]+(?:have(?:[ \t]+got)?|(?:want|need|have)[ \t]+to[ \t]+(?:make|cover))|(?:i|we)['’]ve[ \t]+got|(?:here|there)[ \t]+are)[ \t]+)?$"#,
         caseInsensitive: true
     )
     private static let announcementTail = regex(
-        #"^[ \t]*(?:[.:\n]|(?:to|about|regarding|for)[ \t]+)"#, caseInsensitive: true
-    )
-    private static let presentedCount = regex(
-        #"(?:^|[.!?:;,\n])[ \t]*(?:here|there)[ \t]+are[ \t]+$"#, caseInsensitive: true
-    )
-    private static let inventoryTail = regex(
-        #"^[ \t]+(?:left|remaining|available|in stock|on hand)\b"#, caseInsensitive: true
-    )
-    private static let declarationLead = regex(
-        #"(?:^|[.!?:;,\n])[ \t]*(?:(?:i|we)[ \t]+(?:have(?:[ \t]+got)?|(?:want|need|have)[ \t]+to[ \t]+(?:make|cover))|(?:i|we)['’]ve[ \t]+got|(?:here|there)[ \t]+are)[ \t]+$"#,
+        #"^[ \t]*(?:(?:to|about|regarding|for|at|before|after|on)[ \t]+[^\n]+)?[.:\n]$"#,
         caseInsensitive: true
     )
+    private static let numberAbbreviation = regex(#"\bno\.[ \t]+[0-9]"#, caseInsensitive: true)
+    private static let clarificationLead = regex(
+        #"\b(?:i|we)[ \t]+(?:want|need|would like|have)[ \t]+(?:you[ \t]+)?to[ \t]+"# +
+        #"(?:(?:ask|clarify|check|confirm|know|understand|verify|make sure)[ \t]+|[^.!?;:\n]+\?[ \t]+(?:[\p{L}’']+[ \t]+){0,3})$"#,
+        caseInsensitive: true
+    )
+    private static let confirmation = regex(#"^yes[ \t,]+or[ \t,]+no[.!?]*$"#, caseInsensitive: true)
+    private static let confirmRequest = regex(#"^please[ \t]+confirm[.!]$"#, caseInsensitive: true)
+    private static let questionLead = regex(
+        #"^(?:am|are|can|could|did|do|does|had|has|have|is|may|must|shall|should|was|were|will|would|how|what|when|where|which|who|why)\b"#,
+        caseInsensitive: true
+    )
+    private static let statementFrame = regex(
+        #"^(i|we|you|he|she|it|they|this|that|there)(['’](?:m|re|s|ve|ll|d)|[ \t]+[\p{L}]+(?:['’]t)?)[ \t]+(?=\S)"#,
+        caseInsensitive: true
+    )
+    private static let listInstruction = regex(
+        #"^(?:(?:please|let['’]s)[ \t]+)?(?:"# + instructionVerbs + #"|fix)[ \t]+\S"#,
+        caseInsensitive: true
+    )
+    private static let spokenCardinalMarker = regex(
+        #"^"# + cardinal + #"[ \t]*[,;:][ \t]+\S"#, caseInsensitive: true
+    )
+    private static let singleWordItem = regex(#"^\p{L}[\p{L}\p{M}'’-]*[.!]?$"#)
     private static let bulletPrefix = regex(#"(?m)^[ \t]*(?:[-*+•][ \t]+)+"#)
     private static let printedItem = regex(#"^([1-9][0-9]*)\.[ \t]+\S"#)
     private static let sentenceBreak = regex(#"[.!?]+(?=\s|$)"#)
-    private static let itemSeparator = regex(#"(?:[;\n]+|,[ \t]+(?:and[ \t]+)?|[ \t]+and[ \t]+)"#, caseInsensitive: true)
+    private static let itemPunctuation = #"(?:[;\n]+|,[ \t]+(?:and[ \t]+|(?![ \t]|(?:and|but|for|nor|or|so|yet)\b)))"#
+    private static let punctuatedItems = regex(itemPunctuation, caseInsensitive: true)
+    private static let coordinatedItems = regex(itemPunctuation + #"|[ \t]+and[ \t]+"#, caseInsensitive: true)
     private static let weekdayValue = regex("^" + weekday + "$", caseInsensitive: true)
     private static let clockValue = regex("^" + timeValue + "$", caseInsensitive: true)
     private static let hourValue = regex("^(?:" + clockHour + "|" + numericHour + ")$", caseInsensitive: true)
@@ -138,7 +200,12 @@ public enum TextShape {
     )
     // The period in a dotted meridiem can double as the sentence boundary.
     private static let afterClockSentence = regex(#"^[ \t]+(?:Bring|Meet|Call|Send|Use)[ \t]+\p{L}"#)
-    private static let transition = regex(#"\band[ \t]+then[ \t]+|(?=\bbut[ \t]+(?:i|we|you)\b)"#, caseInsensitive: true)
+    private static let sequenceTransition = regex(#"\band[ \t]+then[ \t]+"#, caseInsensitive: true)
+    private static let contrastTransition = regex(#"(?=\bbut[ \t]+(?:i|we|you)\b)"#, caseInsensitive: true)
+    private static let contrastRequest = regex(
+        #"^but[ \t]+(?:i|we|you)[ \t]+(?:can|could|may|must|should|will|would|need|want|have[ \t]+to)\b"#,
+        caseInsensitive: true
+    )
     private static let reasonStart = regex(#"^so[ \t]+"#, caseInsensitive: true)
     private static let followUpStart = regex(#"^and[ \t]+"#, caseInsensitive: true)
     private static let requestStart = regex(
@@ -197,9 +264,9 @@ public enum TextShape {
             let announcement = greeting.map { String(lead[$0.upperBound...]) } ?? lead
             guard !matches(countedSlot, in: announcement).isEmpty else { continue }
             let replacement = capture(1, from: match, in: text) + " " + capture(2, from: match, in: text)
-            let proposed = lead + replacement + String(text[range.upperBound...])
+            let proposed = announcement + replacement + String(text[range.upperBound...])
             guard let firstDeclaration = matches(declaration, in: proposed).first,
-                  firstDeclaration.range.location == lead.utf16.count,
+                  firstDeclaration.range.location == announcement.utf16.count,
                   let declarationRange = Range(firstDeclaration.range, in: proposed),
                   let formatted = declaredList(in: proposed),
                   formatted.hasPrefix(trimmed(String(proposed[..<declarationRange.upperBound])) + "\n\n1. ")
@@ -228,16 +295,14 @@ public enum TextShape {
     private static func explicitList(in text: String) -> String? {
         guard printedMarkers(in: text).isEmpty else { return nil }
         let markers = matches(explicitMarker, in: text).filter {
-            // A comma can introduce an after-item marker. Mid-clause numbers
-            // can instead be attributes, such as "room number two".
             let named = capture(0, from: $0, in: text).lowercased()
-            if named.hasPrefix("the "), !named.contains(" is that"), !named.contains(" one") { return false }
-            if named.hasPrefix("number "), named.last.map({ !".,;:!?".contains($0) }) == true,
+            guard named.hasPrefix("to the ") || isClauseStart($0, in: text) else { return false }
+            if !capture(1, from: $0, in: text).isEmpty, capture(5, from: $0, in: text).isEmpty,
                let range = Range($0.range, in: text) {
                 let following = trimmed(String(text[range.upperBound...]))
-                guard !matches(itemAction, in: following).isEmpty else { return false }
+                return isExplicitInstruction(following) || !matches(requestStart, in: following).isEmpty
             }
-            return named.hasPrefix("to the ") || isClauseStart($0, in: text)
+            return true
         }
         let numbers = markers.map { match -> Int? in
             let cardinal = capture(1, from: match, in: text)
@@ -251,41 +316,69 @@ public enum TextShape {
               let secondRange = Range(markers[1].range, in: text) else { return nil }
 
         var prefix = trimmed(String(text[..<firstRange.lowerBound]))
+        let introduction = explicitIntroductionEnd(in: prefix, items: markers.count)
+        let introduced = introduction == prefix.endIndex
+        let copular = markers.filter { !capture(4, from: $0, in: text).isEmpty }
+        if !copular.isEmpty {
+            // A series of bare "the first thing is that …" statements can be prose.
+            // Leave the whole block alone if stripping "that" could change its meaning.
+            guard introduced || copular.count < markers.count,
+                  copular.allSatisfy({ marker in
+                      guard capture(5, from: marker, in: text).isEmpty,
+                            let range = Range(marker.range, in: text) else { return false }
+                      let following = trimmed(String(text[range.upperBound...]))
+                      return !matches(explicitClauseSubject, in: following).isEmpty
+                  }) else { return text }
+        }
         let adjacent = trimmed(String(text[firstRange.upperBound..<secondRange.lowerBound])).isEmpty
         let suffix = markers.last.flatMap { Range($0.range, in: text) }.map {
             trimmed(String(text[$0.upperBound...])).isEmpty
         } == true
         var items: [String] = []
         var trailing = ""
+        var introducedSuffix = false
         if adjacent || suffix {
-            // Only an explicit, completed "number N." can label a preceding item.
-            // Bare adjacent ordinals can instead be nouns in the sentence about to follow.
-            let label = capture(0, from: first, in: text).lowercased()
-            guard label.hasPrefix("number "), label.last.map({ ".;!?".contains($0) }) == true,
-                  matches(ambiguousPeriod, in: prefix).isEmpty else { return nil }
-            guard prefix.last.map({ ",:.!?;".contains($0) }) == true else { return nil }
-            let preceding = splitLastSentence(prefix)
-            prefix = preceding.prefix
+            guard isCompletedNumberMarker(first, in: text), matches(ambiguousPeriod, in: prefix).isEmpty,
+                  prefix.last.map({ ",:.!?;".contains($0) }) == true else { return nil }
+            let heading = introduction.map { trimmed(String(prefix[..<$0])) } ?? ""
+            let beforeMarker = introduction.map { trimmed(String(prefix[$0...])) } ?? prefix
+            let preceding = splitLastSentence(beforeMarker)
+            var context = preceding.prefix
             var firstItem = preceding.sentence
+            var requestWithReason = false
             // A reason that follows a conjunction-led instruction stays with that instruction.
             if !matches(reasonStart, in: firstItem).isEmpty {
-                let previous = splitLastSentence(prefix)
+                let previous = splitLastSentence(context)
                 if !matches(followUpStart, in: previous.sentence).isEmpty {
-                    prefix = previous.prefix
+                    context = previous.prefix
                     firstItem = previous.sentence + " " + firstItem
+                    requestWithReason = adjacent && hasEmbeddedRequest(in: previous.sentence)
                 }
             }
+            introducedSuffix = introduction != nil
+            guard introducedSuffix || requestWithReason || isExplicitInstruction(firstItem) else { return nil }
+            prefix = [heading, context].filter { !$0.isEmpty }.joined(separator: " ")
             items.append(firstItem)
         } else {
             guard prefix.isEmpty || prefix.last.map({ ",:.!?;".contains($0) }) == true else { return nil }
+            if !introduced, let separator = prefix.last, ",:".contains(separator) {
+                let following = trimmed(String(text[firstRange.upperBound..<secondRange.lowerBound]))
+                let instructionAfterColon = separator == ":" && !isCompletedNumberMarker(first, in: text) &&
+                    isExplicitInstruction(following)
+                guard instructionAfterColon ||
+                      hasRepeatedNumberPrefixes(markers, in: text, minimumItems: separator == ":" ? 2 : 3)
+                else { return nil }
+            }
         }
 
         if suffix && !adjacent {
             var start = firstRange.upperBound
             for marker in markers.dropFirst() {
-                guard let range = Range(marker.range, in: text) else { return nil }
+                guard isCompletedNumberMarker(marker, in: text),
+                      let range = Range(marker.range, in: text) else { return nil }
                 let item = trimmed(String(text[start..<range.lowerBound]))
-                guard item.last.map({ ",:.!?;".contains($0) }) == true else { return nil }
+                guard item.last.map({ ",:.!?;".contains($0) }) == true,
+                      introducedSuffix || isExplicitInstruction(item) else { return nil }
                 items.append(item)
                 start = range.upperBound
             }
@@ -302,8 +395,12 @@ public enum TextShape {
                 end = text.endIndex
             }
             let item = trimmed(String(text[current.upperBound..<end]))
-            if item.isEmpty, capture(0, from: markers[index], in: text).lowercased().hasPrefix("to the "),
-               let previous = items.last {
+            let marker = markers[index]
+            let named = capture(0, from: marker, in: text).lowercased()
+            if !introduced, !capture(3, from: marker, in: text).isEmpty,
+               capture(4, from: marker, in: text).isEmpty, !named.hasPrefix("to the "),
+               !isExplicitInstruction(item) { return nil }
+            if item.isEmpty, named.hasPrefix("to the "), let previous = items.last {
                 let split = splitLastSentence(previous)
                 guard !split.prefix.isEmpty else { return nil }
                 items[items.count - 1] = split.prefix
@@ -327,59 +424,152 @@ public enum TextShape {
         return trailing.isEmpty ? list : list + "\n\n" + trailing
     }
 
-    private static func declaredList(in text: String) -> String? {
-        guard printedMarkers(in: text).isEmpty, matches(ambiguousPeriod, in: text).isEmpty else { return nil }
+    private static func explicitIntroductionEnd(in text: String, items: Int) -> String.Index? {
+        matches(explicitIntroduction, in: text).last(where: { match in
+            let number = capture(1, from: match, in: text)
+            return number.isEmpty || count(number) == items
+        }).flatMap { Range($0.range, in: text)?.upperBound }
+    }
+
+    private static func isCompletedNumberMarker(_ marker: NSTextCheckingResult, in text: String) -> Bool {
+        let punctuation = capture(5, from: marker, in: text)
+        return !capture(1, from: marker, in: text).isEmpty && (punctuation == "." || punctuation == ";")
+    }
+
+    private static func hasRepeatedNumberPrefixes(_ markers: [NSTextCheckingResult], in text: String,
+                                                  minimumItems: Int) -> Bool {
+        guard markers.count >= minimumItems, let first = markers.first,
+              isDelimitedNumberPrefix(first, in: text),
+              markers.filter({ isDelimitedNumberPrefix($0, in: text) }).count >= 2 else { return false }
+        return markers.dropFirst().allSatisfy { marker in
+            guard let range = Range(marker.range, in: text),
+                  trimmed(String(text[..<range.lowerBound])).last.map({ ".!?;".contains($0) }) == true
+            else { return false }
+            return isDelimitedNumberPrefix(marker, in: text) || !capture(4, from: marker, in: text).isEmpty
+        }
+    }
+
+    private static func isDelimitedNumberPrefix(_ marker: NSTextCheckingResult, in text: String) -> Bool {
+        !capture(1, from: marker, in: text).isEmpty && [",", ":", ";"].contains(capture(5, from: marker, in: text))
+    }
+
+    private static func hasEmbeddedRequest(in text: String) -> Bool {
+        matches(embeddedRankQuestion, in: text).isEmpty &&
+            (!matches(explicitConditionalRequest, in: text).isEmpty || !matches(embeddedQuestion, in: text).isEmpty)
+    }
+
+    private static func isExplicitInstruction(_ text: String) -> Bool {
+        guard let first = split(after: sentenceBreak, in: text).first else { return false }
+        if first.last == "?", !matches(explicitQuestion, in: first).isEmpty {
+            return matches(rankQuestion, in: first).isEmpty
+        }
+        return !matches(explicitCommand, in: first).isEmpty && matches(explicitNominalPredicate, in: first).isEmpty
+    }
+
+    private static func declaredList(in text: String, restartedAt: Int? = nil) -> String? {
+        guard printedMarkers(in: text).isEmpty, matches(ambiguousPeriod, in: text).isEmpty,
+              matches(numberAbbreviation, in: text).isEmpty else { return nil }
         for match in matches(declaration, in: text) {
-            guard let expected = count(capture(1, from: match, in: text)), expected >= 2,
-                  let range = Range(match.range, in: text) else { continue }
+            guard restartedAt == nil || restartedAt == match.range.location,
+                  let expected = count(capture(1, from: match, in: text)), expected >= 2,
+                  let range = Range(match.range, in: text),
+                  let nounRange = Range(match.range(at: 2), in: text) else { continue }
             let prefix = trimmed(String(text[..<range.upperBound]))
             let body = trimmed(String(text[range.upperBound...]))
             let sentences = split(after: sentenceBreak, in: body)
-            guard let nounRange = Range(match.range(at: 2), in: text) else { continue }
             let titleTail = String(text[nounRange.upperBound..<range.upperBound])
             let lead = String(text[..<range.lowerBound])
-            let announced = matches(inventoryTail, in: titleTail).isEmpty && (isClauseStart(match, in: text) ||
-                !matches(presentedCount, in: lead).isEmpty ||
-                (!matches(declarationLead, in: lead).isEmpty && !matches(announcementTail, in: titleTail).isEmpty))
-            let asksForTwo = ["questions", "things"].contains(capture(2, from: match, in: text).lowercased()) &&
-                !matches(pairedRequestLead, in: String(text[..<range.lowerBound])).isEmpty
-            if expected == 2, announced || asksForTwo, let first = sentences.first, first.last == "?" {
-                let clauses = split(on: transition, in: first)
-                if clauses.count == 2, let list = render(prefix: prefix, items: clauses) {
-                    let rest = sentences.dropFirst().joined(separator: " ")
-                    return rest.isEmpty ? list : list + "\n\n" + rest
-                }
+            let noun = capture(2, from: match, in: text).lowercased()
+            let announced = restartedAt != nil || (!matches(declarationLead, in: lead).isEmpty &&
+                !matches(announcementTail, in: titleTail).isEmpty)
+            if expected == 2, let paired = pairedQuestions(prefix: prefix, lead: lead, noun: noun,
+                                                            announced: announced, sentences: sentences) {
+                return paired
             }
-            // A reported quantity ("we shipped two items") does not introduce a list.
-            guard announced else { continue }
-            if sentences.count == expected {
-                // Possessing points can describe a score. Without a colon or spoken ordinals,
-                // require questions or instructions before treating the sentences as those points.
-                if capture(2, from: match, in: text).lowercased() == "points", prefix.last != ":",
-                   !isClauseStart(match, in: text), !sentences.allSatisfy({
-                       $0.last == "?" || !matches(itemAction, in: $0).isEmpty
-                   }) { continue }
+            guard announced, !sentences.isEmpty,
+                  !sentences.allSatisfy({ !matches(spokenCardinalMarker, in: $0).isEmpty }) else { continue }
+            let hasColon = prefix.last == ":"
+            if sentences.count == expected,
+               hasColon || sentences.allSatisfy(isIndependentItem) ||
+               parallelStatements(sentences, noun: noun, restarted: restartedAt != nil) {
                 return render(prefix: prefix, items: sentences)
             }
 
-            // A single sentence can enumerate items. A multi-sentence enumeration
-            // needs one unambiguous extra split to make the declared count.
-            let extraSplits = sentences.indices.map { split(on: itemSeparator, in: sentences[$0]) }
-            let qualifying = extraSplits.indices.filter { sentences.count - 1 + extraSplits[$0].count == expected }
-            if qualifying.count == 1, let index = qualifying.first {
-                var items = sentences
-                items.replaceSubrange(index...index, with: extraSplits[index])
-                return render(prefix: prefix, items: items)
+            if sentences.count < expected {
+                for separator in [punctuatedItems, coordinatedItems] {
+                    let splits = sentences.map { split(on: separator, in: $0) }
+                    let qualifying = splits.indices.filter { sentences.count - 1 + splits[$0].count == expected }
+                    guard qualifying.count == 1, let index = qualifying.first else { continue }
+                    var items = sentences
+                    items.replaceSubrange(index...index, with: splits[index])
+                    if hasColon || items.allSatisfy(isIndependentItem) ||
+                        items.allSatisfy({ !matches(singleWordItem, in: $0).isEmpty }) ||
+                        parallelStatements(items, noun: noun, restarted: restartedAt != nil) {
+                        return render(prefix: prefix, items: items)
+                    }
+                }
             }
 
-            // After a two-item announcement, one overt transition can separate
-            // two multi-sentence items, or two parallel clauses in one sentence.
+            // A spoken sequence can group context and follow-up sentences with each request.
             guard expected == 2 else { continue }
-            let parts = split(on: transition, in: body)
-            guard parts.count == 2 else { continue }
-            return render(prefix: prefix, items: parts)
+            let parts = split(on: sequenceTransition, in: body)
+            if parts.count == 2, parts.allSatisfy({
+                split(after: sentenceBreak, in: $0).contains {
+                    isIndependentItem($0) || !matches(requestStart, in: $0).isEmpty
+                }
+            }) {
+                return render(prefix: prefix, items: parts)
+            }
+        }
+
+        // Some declarative items become unambiguous only when the speaker restarts the count.
+        // Keep that evidence local to the declaration it actually introduced.
+        guard restartedAt == nil else { return nil }
+        for restart in matches(countedCorrection, in: text) {
+            guard let range = Range(restart.range, in: text),
+                  !matches(countedSlot, in: splitLastSentence(String(text[..<range.lowerBound])).sentence).isEmpty
+            else { continue }
+            let replacement = capture(1, from: restart, in: text) + " " + capture(2, from: restart, in: text)
+            var repaired = text
+            repaired.replaceSubrange(range, with: replacement)
+            if let list = declaredList(in: repaired, restartedAt: restart.range.location) { return list }
         }
         return nil
+    }
+
+    private static func isIndependentItem(_ text: String) -> Bool {
+        (text.last == "?" && !matches(questionLead, in: text).isEmpty) ||
+            !matches(listInstruction, in: text).isEmpty
+    }
+
+    private static func parallelStatements(_ sentences: [String], noun: String, restarted: Bool) -> Bool {
+        guard restarted || noun == "reasons" || noun == "points" else { return false }
+        let frames = sentences.compactMap { sentence in
+            matches(statementFrame, in: sentence).first.map {
+                capture(0, from: $0, in: sentence).lowercased().replacingOccurrences(of: "’", with: "'")
+            }
+        }
+        guard let first = frames.first, frames.count == sentences.count,
+              frames.dropFirst().first == first else { return false }
+        return restarted || frames.allSatisfy { $0 == first }
+    }
+
+    private static func pairedQuestions(prefix: String, lead: String, noun: String,
+                                        announced: Bool, sentences: [String]) -> String? {
+        guard ["questions", "things"].contains(noun), sentences.count == 2,
+              sentences[0].last == "?" else { return nil }
+        let closing = sentences[1]
+        let clarifying = !matches(clarificationLead, in: lead).isEmpty && !matches(confirmation, in: closing).isEmpty
+        let announcedQuestions = announced && noun == "questions" &&
+            (!matches(confirmation, in: closing).isEmpty || !matches(confirmRequest, in: closing).isEmpty)
+        guard clarifying || announcedQuestions else { return nil }
+
+        let parts = split(on: contrastTransition, in: sentences[0])
+        guard parts.count == 2,
+              clarifying || (!matches(questionLead, in: parts[0]).isEmpty &&
+                            !matches(contrastRequest, in: parts[1]).isEmpty),
+              let list = render(prefix: prefix, items: parts) else { return nil }
+        return list + "\n\n" + closing
     }
 
     private static func render(prefix: String, items: [String]) -> String? {
