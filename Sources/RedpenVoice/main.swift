@@ -7,6 +7,35 @@ import Carbon.HIToolbox
 import SwiftUI
 import VoiceCore
 
+/// AppKit needs exactly one reply to a deferred quit. A deadline returns control to the
+/// user; only a second, explicitly confirmed quit can throw away unfinished words.
+enum DictationQuit {
+    case idle, waiting, timedOut
+
+    enum Request { case quit, finishFirst, alreadyWaiting, askBeforeDiscarding }
+
+    mutating func request(unfinished: Bool) -> Request {
+        guard self != .waiting else { return .alreadyWaiting }
+        guard unfinished else { self = .idle; return .quit }
+        guard self != .timedOut else { return .askBeforeDiscarding }
+        self = .waiting
+        return .finishFirst
+    }
+
+    mutating func workChanged(unfinished: Bool) -> Bool {
+        guard !unfinished else { return false }
+        let answerQuit = self == .waiting
+        self = .idle
+        return answerQuit
+    }
+
+    mutating func timeout() -> Bool {
+        guard self == .waiting else { return false }
+        self = .timedOut
+        return true
+    }
+}
+
 /// Redpen Voice: hold a key, talk, let go, and the words land where the cursor is. Apple's on-device engine, raw by
 /// default, everything kept on this Mac.
 @MainActor
@@ -17,9 +46,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Enter stops and sends once every word is in (D-1008).
     private let enterTap = EnterSendTap.shared
     /// The held Enter and the dictation it waits for.
-    private var enterWait: (id: Int, gen: Int, long: Bool)?
+    private var enterWait: (id: Int, gen: Int, sameField: () -> Bool)?
     private var lastEndingGen = 0
-    private var lastEndingDelivered = false
     /// The newest ending is a long talk's (D-1023), and how long it ran, for an Enter pressed after you stopped.
     private var lastEndingLong: (long: Bool, seconds: Double) = (false, 0)
     private var enterArmTimer: Timer?
@@ -651,7 +679,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         keys.onDown = { [weak self] in self?.begin(); return self?.pendingStart != nil || self?.session != nil }
         keys.onBlocked = { [weak self] in
-            self?.hud.flash("That hold didn’t record. Release the key and try again.", for: 3)
+            self?.hud.blockedHoldNotice()
         }
         keys.onUp = { [weak self] in self?.end() }
         keys.onCancel = { [weak self] reason in self?.cancel(reason: reason) }
@@ -828,21 +856,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.terminate(nil)
     }
 
-    /// Quit asked while you are talking: finish the dictation and write the words first, then go.
+    /// Finish and save every outstanding dictation before answering AppKit.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // A meeting being recorded is closed off on disk; the next launch offers to write its notes.
         liveWords.stop()
         if let m = meeting { _ = m.stop(); meeting = nil; Log.note("meeting: quit mid-meeting, the recording is kept for the next launch") }
-        guard session != nil || pendingStart != nil || writing > 0 else {
-            if pausedMedia || browserTakeover != nil || browserResume != nil { releaseMediaOnQuit() }
-            return .terminateNow
+        switch dictationQuit.request(unfinished: hasUnfinishedDictation) {
+        case .finishFirst:
+            Log.note("quit asked mid-dictation, finishing first")
+            let timer = Timer(timeInterval: 60, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated { self?.quitWaitExpired() }
+            }
+            quitDeadline = timer
+            RunLoop.main.add(timer, forMode: .common)
+            RunLoop.main.add(timer, forMode: .modalPanel)
+            // Starting can fail synchronously in end(). Let AppKit receive terminateLater before replying.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.quitting, self.session != nil || self.pendingStart != nil else { return }
+                self.end()
+            }
+            return .terminateLater
+        case .alreadyWaiting:
+            return .terminateLater
+        case .askBeforeDiscarding:
+            let alert = NSAlert()
+            alert.messageText = "Quit before Voice finishes writing?"
+            alert.informativeText = "Quitting now can lose words from your unfinished dictation."
+            alert.addButton(withTitle: "Keep Writing")
+            alert.addButton(withTitle: "Quit Anyway")
+            NSApp.activate(ignoringOtherApps: true)
+            guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+        case .quit:
+            break
         }
-        Log.note("quit asked mid-dictation, finishing first")
-        quitting = true
-        if session != nil || pendingStart != nil { end() }
-        return .terminateLater
+        if pausedMedia || browserTakeover != nil || browserResume != nil { releaseMediaOnQuit() }
+        return .terminateNow
     }
-    private var quitting = false
+
+    private var dictationQuit = DictationQuit.idle
+    private var quitting: Bool { dictationQuit == .waiting }
+    private var quitDeadline: Timer?
+    private var hasUnfinishedDictation: Bool { pendingStart != nil || session != nil || writing > 0 }
+
+    private func replyIfQuitDone() {
+        guard dictationQuit.workChanged(unfinished: hasUnfinishedDictation) else { return }
+        quitDeadline?.invalidate()
+        quitDeadline = nil
+        NSApp.reply(toApplicationShouldTerminate: true)
+    }
+
+    private func quitWaitExpired() {
+        guard hasUnfinishedDictation else { replyIfQuitDone(); return }
+        guard dictationQuit.timeout() else { return }
+        quitDeadline = nil
+        NSApp.reply(toApplicationShouldTerminate: false)
+        hud.writing("Still writing. Quit again for options.")
+    }
+
     private var updateWatch: AnyCancellable?
     /// The dictation a video decision belongs to, kept even after you let go, and how much of it came from before the
     /// key went down. A new one for every press.
@@ -940,7 +1010,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var endRequested = false
         var activate: (() -> Void)?
         var mediaRecording: SoundTap.Recording?
-        var previousEnterWait: (id: Int, gen: Int, long: Bool)?
         init(id: Int, format: AVAudioFormat, stamp: StartTarget.Stamp) {
             self.id = id; self.format = format; targetStamp = stamp
             targetWait = StartTargetWait(at: beganUptime)
@@ -963,7 +1032,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { hud.flash("Allow the microphone"); return }
         let capture = PendingStart(id: keys.captureID, format: format, stamp: StartTarget.stamp())
         capture.input = keys.trackDraft(since: capture.beganUptime)
-        capture.previousEnterWait = enterWait; enterWait = nil
+        if let held = enterTap.waitingID() { enterTap.drop(held, why: "a new press began") }
         pendingStart = capture
         // Take over the existing pause on accepted down, before any asynchronous discovery can race its resume.
         resumeWork?.cancel(); resumeWork = nil
@@ -1021,10 +1090,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if firstRun?.isOpen == true { firstRun?.keySeen() }
         suggestionWork?.cancel(); hud.hideSuggestion()
         if waitingText != nil { stopWaiting(); Log.note("insert: new press, the waiting words stay for paste") }
-        if let w = capture.previousEnterWait {
-            capture.previousEnterWait = nil
-            enterTap.drop(w.id, why: "a new press began")
-        }
         fixWatch.finish()
         let (s, module) = engine.session(config)
         session = s
@@ -1478,12 +1543,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         StartTrace.note(.cancelled, gesture: keys.gestureID, capture: keys.captureID, value: 3)
         keys.discard()
         cancel(reason: .startFailure)
-        if quitting, writing == 0, session == nil { NSApp.reply(toApplicationShouldTerminate: true) }
         hud.flash(message)
     }
 
     /// Fn was a shortcut, not talking: drop the audio, put the music back, no words written.
     private func cancel(reason: TalkKeyState.CancelReason = .otherKey) {
+        defer { replyIfQuitDone() }
         let pending = pendingStart
         pendingStart = nil
         pending?.audio.discard(); pending?.mediaRecording?.stop(); pending?.activate = nil
@@ -1528,6 +1593,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// words are in. While the words are still on their way (you stopped with Fn): Enter waits for them. Anywhere
     /// else (a page, a control, Voice's own window): it goes straight on.
     private func enterHeld(_ id: Int) {
+        guard enterTap.waitingID() == id, enterWait?.id != id else { return }
         let textBox = !Insert.ownWindowInFront && Insert.focus().kind != .notText
         guard config.enterSends ?? true, meeting == nil, textBox else {
             enterTap.release(id, why: textBox ? "not dictating" : "not a text box"); return
@@ -1535,7 +1601,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if session != nil || pendingStart != nil {
             let seconds = Date().timeIntervalSince(startedAt)
             let long = LongTalk.isLong(seconds: seconds)
-            enterWait = (id, delivery, long)
+            enterWait = (id, delivery, Insert.returnField())
             if long { enterTap.waitLonger(id) }
             Log.note("enter: stops the dictation, sends when the words are in\(long ? " (long talk, waits up to a minute)" : "")")
             keys.stopFromEnter()
@@ -1543,31 +1609,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             hud.writing(long ? LongTalk.sendingNote(seconds: seconds) : EnterSend.waitingNote)
         } else if writing > 0 {
             let long = lastEndingLong.long
-            enterWait = (id, lastEndingGen, long)
+            enterWait = (id, lastEndingGen, Insert.returnField())
             if long { enterTap.waitLonger(id) }
             Log.note("enter: waits for the words on their way\(long ? " (long talk, waits up to a minute)" : "")")
             hud.writing(long ? LongTalk.sendingNote(seconds: lastEndingLong.seconds) : EnterSend.waitingNote)
         } else {
             // The ending may have just finished: the same moment for the app to take the words in.
-            if lastEndingDelivered { enterTap.release(id, after: EnterSend.settle, why: "words already in") }
-            else { enterTap.drop(id, why: "delivery was not confirmed") }
+            enterTap.release(id, why: "nothing on its way")
         }
     }
 
     /// The dictation's ending is done: the held Enter goes, after a moment for the app when the words went in.
-    private func finishEnter(gen: Int, wordsIn: Bool) {
-        if gen == lastEndingGen { lastEndingDelivered = wordsIn }
-        guard let w = enterWait, w.gen == gen else { return }
-        enterWait = nil
-        // A long talk whose words didn't all go in: the box may hold only part of them, so Enter isn't sent (D-1023).
-        // The ending's own message says what happened.
-        if !wordsIn { enterTap.drop(w.id, why: "not every word went in"); return }
-        // Words in close to the minute: the deadline moves, so the moment for the app can't lose the Enter.
-        if w.long { enterTap.waitLonger(w.id) }
-        enterTap.release(w.id, after: EnterSend.settle, why: "words in")
+    private func finishEnter(gen: Int, wordsIn: Bool, checked: String) {
+        // Claim a hardware press even if its main-thread callback is queued behind this ending.
+        let lastWriter = writing == 1 && session == nil && pendingStart == nil
+        let pending = enterTap.waitingID(disarming: lastWriter)
+        if enterWait == nil, lastWriter, gen == lastEndingGen, let pending {
+            enterWait = (pending, gen, Insert.returnField())
+        }
+        guard let w = enterWait, w.gen == gen, w.id == pending else { return }
+        guard wordsIn, w.sameField(), let unchanged = Insert.verifiedReturnTarget(checked) else {
+            enterTap.drop(w.id, why: "not every word could be confirmed")
+            return
+        }
+        // Confirmed just before a deadline: keep the same press through the settle and edit boundary.
+        enterTap.waitLonger(w.id)
+        enterTap.release(w.id, after: EnterSend.settle, why: "words in") { [weak self] in
+            self?.delivery == gen && unchanged()
+        }
     }
 
-    /// A long talk's held Enter was dropped, not sent: the bar says so, and ⌃⌥V has the words.
+    /// A held Enter was dropped. Part of the dictation may already be in the box.
     private func enterDropped(_ id: Int, why: String) {
         Log.note("enter: not sent (\(why))")
         // Dropped for a new press: that press has the bar now.
@@ -1576,20 +1648,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if session == nil { hud.flash(LongTalk.notSent, for: 4) }
     }
 
-    /// A held Enter went out. Take back must not guess after it. Sent early (the cap, a second Enter): the words still
+    /// A held Enter went out. Take back must not guess after it. Sent early (a second Enter): the words still
     /// go where the ending puts them, and the bar drops its note.
     private var enterRevision = 0
     private func enterSent(_ id: Int, why: String) {
-        enterRevision += 1
-        Insert.typedSince = true
-        userTypedInStartBox(sent: true)
         Log.note("enter: sent (\(why))")
         guard let w = enterWait, w.id == id else { return }
         enterWait = nil
+        guard w.gen == delivery else { return }
+        enterRevision += 1
+        Insert.typedSince = true
+        Insert.forgetLast()
+        userTypedInStartBox(sent: true)
         if writing > 0 { hud.writing("") }
     }
 
     private func discard() {
+        defer { replyIfQuitDone() }
         if let capture = pendingStart {
             pendingStart = nil; capture.audio.discard(); capture.mediaRecording?.stop(); capture.activate = nil
             keys.discard(); recorder.end(); session?.cancel(); session = nil; browserPause?.stop(cancelled: true)
@@ -2174,7 +2249,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// text still goes where you are (after taking the drafts back out of the first box when `takeBack`). `kept`:
     /// settled without typing it here, and its own log line says which (D-1603): a send seen, a newer press or
     /// Escape, waiting for a click into a text box, or a box that couldn't be confirmed.
-    enum DraftEnd { case landed, kept, deliver(takeBack: Bool) }
+    enum DraftEnd { case landed, kept, uncertain, deliver(takeBack: Bool) }
 
     /// Recover only our complete AX insertion or exact posted-key prefix in the original box.
     /// Keep the ordinary swap's expected-value, cursor and quiet guards, and never retry a failed swap.
@@ -2293,6 +2368,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Selected words are never replaced: finishingText puts the cursor at the end of the selection first.
             let typedIn = await Insert.finishingText(words, joining: d.generation, while: { mine() && !start.sent })
             Insert.forgetLast()
+            if Insert.finishUncertain {
+                if mine() { keepForPaste(WordsLand.checkNote) }
+                return .uncertain
+            }
             if typedIn { outcome = .landed }
             else {
                 settleNotLanded(checked: text, early: early, long: false, newer: delivery != d.generation, cancelled: d.owner.isCancelled)
@@ -2311,6 +2390,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .unconfirmed:
             if delivery == d.generation { keepForPaste(WordsLand.checkNote) }
             Log.note("insert: the box couldn't be confirmed after Voice's fix, kept for paste")
+            return .uncertain
         case .superseded, .rest, .whole: break
         }
         return .kept
@@ -2368,6 +2448,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let lag = d.firstLag.map { "\(Log.ms($0))ms" } ?? "none"
         let result: String
         switch end {
+        case .uncertain: result = "delivery unconfirmed"
         case .landed: result = "checked text confirmed"
         case .kept: result = "checked text not put in by this ending (the insert line says why)"
         case .deliver: result = "checked text goes where you are"
@@ -2463,6 +2544,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             // Take back can't remove the whole long talk, so it removes nothing, as after any draft ending.
             Insert.forgetLast()
+            if pasted.posted, !pasted.landed { end = .uncertain }
             if pasted.landed { end = .landed; if mine() { hud.hide() } }
             else if start.sent, mine() { keptAfterSend(start, typed: d.runs.map(\.text).joined(), checked: text) }
             else if needsPaste, !pasted.posted, mine(), !d.owner.isCancelled {
@@ -2474,7 +2556,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             else if mine() {
                 // The one paste was tried and not confirmed. ⌃⌥V pastes every word, which would repeat the start.
-                keepForPaste(pasted.copied ? "Check the box. If the end is missing, ⌘V pastes it" : "Check the box. If the end is missing, History has it")
+                keepForPaste(WordsLand.recoveryNote(leftNothing: !pasted.posted, whole: false, copiedRemainder: pasted.copied))
             }
         } else if start.sent, mine() {
             keptAfterSend(start, typed: d.runs.map(\.text).joined(), checked: text)
@@ -2676,7 +2758,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Log.note("insert: cursor not in a text box (\(focus.role)), waiting for a click")
             holdForClick(waiting ?? checked, long: long, early: early, textBoxOnly: true)
         case .checkTheBox:
-            keepForPaste(WordsLand.checkNote)
+            let whole = early?.isEmpty != false && (waiting == nil || waiting == checked)
+            keepForPaste(WordsLand.recoveryNote(leftNothing: Insert.finishLeftNothing, whole: whole))
             Log.note("insert: typing wasn't confirmed in the box (\(focus.role)), kept for paste")
         }
     }
@@ -2950,7 +3033,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             // The one paste was tried and not confirmed.
-            else { keepForPaste(r.copied ? "Didn't see it land. ⌘V pastes it" : "Couldn't paste it here. Press ⌃⌥V") }
+            else {
+                keepForPaste(WordsLand.recoveryNote(leftNothing: !r.posted, whole: !appended && lastSaid?.text == text,
+                                                    copiedRemainder: r.copied))
+            }
             Log.note("insert: long talk pasted after a click into \(focus.role), \(r.landed)")
             return
         }
@@ -2968,7 +3054,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             case .sendSeen: keptAfterSend(early?.box, typed: early?.typed ?? "", checked: text)
             // Typing, and the one paste where two reads allowed it, were tried and the box didn't confirm.
-            default: keepForPaste(WordsLand.checkNote)
+            default:
+                keepForPaste(WordsLand.recoveryNote(leftNothing: Insert.finishLeftNothing, whole: !appended && lastSaid?.text == text))
             }
         }
         Log.note("insert: pasted after a click into \(focus.role), \(ok)")
@@ -3179,7 +3266,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let targetUncertain = startTargetUncertain
         writing += 1
         lastEndingGen = gen
-        lastEndingDelivered = false
         lastEndingLong = (long, seconds)
         refreshEnterArm()
         let releasedAt = Date()
@@ -3257,6 +3343,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         switch long ? await self.finishLongDrafts(d, s, text: text, released: releasedAt, gen: gen)
                                     : await self.finishDrafts(d, s, text: text, released: releasedAt) {
                         case .landed: inserted = true
+                        case .uncertain: deliveryUncertain = true
                         case .kept: break
                         case .deliver(let back):
                             whole = true; rest = text
@@ -3371,6 +3458,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             Log.note("insert: thrown away while the words were going in, kept for paste")
                         } else if case .unconfirmed = back {
                             // Voice's own swap stopped partway and couldn't be finished or told from a read.
+                            deliveryUncertain = true
                             self.keepForPaste(WordsLand.checkNote)
                             Log.note("insert: the box couldn't be confirmed after Voice's fix, kept for paste")
                         } else if noBox {
@@ -3384,9 +3472,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             let typing: () -> Bool = { mine() && typedBox?.sent != true }
                             // A long talk's words go in with one paste (D-1023), after the pieces typed live or as the whole.
                             var longPaste = Insert.PasteResult(landed: false, copied: false)
+                            let originalElement = Insert.focusedElement()?.0
                             if long {
                                 longPaste = await Insert.paste(rest, shape: appended ? .append : .whole, while: typing)
                                 inserted = longPaste.landed
+                                deliveryUncertain = longPaste.posted && !longPaste.landed
                                 // Take back can't remove the pieces typed live together with this paste: nothing rather than half.
                                 if appended { Insert.forgetLast() }
                             }
@@ -3398,7 +3488,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             newer = self.delivery != gen || self.enterRevision != endingEnterRevision
                             // The words were seen where you are: only now do the typed words leave the first box.
                             if inserted, !Insert.unconfirmed, let takeBack { earlyWordsStayed = !(await takeBack()) }
-                            if inserted, !newer { self.fixWatch.watch(text) }
+                            if inserted, !newer, let target = (long ? nil : Insert.lastEdit?.element) ?? originalElement,
+                               Insert.focusedElement().map({ CFEqual($0.0, target) }) == true { self.fixWatch.watch(text) }
                             if inserted, !newer, draftHandled == false, !s.hadMedia { self.pointOutWords(text, audio: s.recorded, gen: gen) }
                             if inserted {
                                 if newer {}
@@ -3413,12 +3504,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                     Log.note("insert: cursor not in a text box (\(focus.role)), waiting for a click")
                                     self.holdForClick(whole ? text : rest, long: true, early: early, textBoxOnly: true)
                                 }
-                                // The one paste was tried and not confirmed. With the start already in the box,
-                                // ⌃⌥V would paste it again, so the bar points at the box.
-                                else if appended {
-                                    self.keepForPaste(longPaste.copied ? "Check the box. If the end is missing, ⌘V pastes it" : "Check the box. If the end is missing, History has it")
+                                else {
+                                    self.keepForPaste(WordsLand.recoveryNote(leftNothing: !longPaste.posted,
+                                                                            whole: !appended, copiedRemainder: longPaste.copied))
                                 }
-                                else { self.keepForPaste("Paste not confirmed. Check the box. ⌃⌥V has it") }
                             } else {
                                 // Not in: the words wait for a click when nothing arrived and this is no real text
                                 // box. Otherwise a send seen, a newer press, or typing and the one paste not confirmed.
@@ -3445,14 +3534,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                                      keep: self.config.historyKeep ?? "all")
                     }
                     // A long talk whose last words didn't come through hasn't every word in (D-1023).
-                    self.finishEnter(gen: gen, wordsIn: inserted && deliveryVerified && !s.endingLost && !newer && !text.isEmpty)
+                    self.finishEnter(gen: gen, wordsIn: inserted && deliveryVerified && !s.endingLost && !newer && !text.isEmpty, checked: text)
                     self.writing -= 1
                     self.refreshEnterArm()
                     self.resumeMedia()
                     Log.note("dictation \(Log.int(seconds))s, \(raw.split(separator: " ").count) words, write \(Log.ms(Date().timeIntervalSince(t0)))ms, engine \(engineMs)ms, key up to done \(Log.ms(Date().timeIntervalSince(releasedAt)))ms, into \(app), inserted \(deliveryUncertain ? "uncertain" : String(inserted))")
                     self.refreshMenu()
                     if !newer, !text.isEmpty, !s.endingLost { self.scheduleWordSuggestion(gen: gen) }
-                    if self.quitting, self.writing == 0, self.session == nil, self.pendingStart == nil { NSApp.reply(toApplicationShouldTerminate: true) }
+                    self.replyIfQuitDone()
                 }.value
                 if !retryTap { break }
             }

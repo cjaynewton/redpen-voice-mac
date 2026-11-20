@@ -69,10 +69,14 @@ final class BugHuntTests: XCTestCase {
     }
 
     func testQuitWaitsForWriting() throws {
-        let quit = try source("main", from: "func applicationShouldTerminate(", until: "private var quitting")
-        XCTAssertTrue(quit.contains("writing > 0"))
+        let quit = try source("main", from: "private var hasUnfinishedDictation:", until: "private func replyIfQuitDone(")
+        for owner in ["pendingStart != nil", "session != nil", "writing > 0"] { XCTAssertTrue(quit.contains(owner), owner) }
         let end = try source("main", from: "self.writing -= 1", until: "if !retryTap")
-        XCTAssertTrue(end.contains("self.writing == 0"))
+        XCTAssertTrue(end.contains("self.replyIfQuitDone()"))
+        for (start, stop) in [("private func cancel(reason:", "let pending ="), ("private func discard()", "if let capture")] {
+            let cancel = try source("main", from: start, until: stop)
+            XCTAssertTrue(cancel.contains("defer { replyIfQuitDone() }"))
+        }
     }
 
     func testTrackReadErrorsPropagate() throws {

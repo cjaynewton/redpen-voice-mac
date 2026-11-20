@@ -264,6 +264,17 @@ final class HUD {
         box.message = note; box.success = false
         transition(.writing)
     }
+    func blockedHoldNotice() {
+        let message = "That hold didn’t record. Release the key and try again."
+        guard box.state == .writing else { flash(message, for: 3); return }
+        guard box.message != message else { return }
+        let previous = box.message
+        writing(message)
+        schedule(after: 3) { hud in
+            if hud.box.state == .writing, hud.box.message == message { hud.writing(previous) }
+        }
+    }
+
     func level(_ v: Float) { latest = v.isFinite ? min(1, max(0, CGFloat(v))) : 0 }
 
     func caption(_ text: String) {

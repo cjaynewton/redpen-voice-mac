@@ -65,4 +65,11 @@ public enum WordsLand {
     }
 
     public static let checkNote = "Check the box before adding missing words."
+
+    /// Paste last contains the entire dictation. Offer it only when the whole dictation is missing.
+    public static func recoveryNote(leftNothing: Bool, whole: Bool, copiedRemainder: Bool = false) -> String {
+        guard leftNothing else { return checkNote }
+        if whole { return "Words kept. Press ⌃⌥V to paste." }
+        return copiedRemainder ? "The end is missing. ⌘V pastes it." : "History has the missing words."
+    }
 }

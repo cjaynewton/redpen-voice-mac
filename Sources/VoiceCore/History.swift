@@ -8,9 +8,31 @@ public struct Entry: Codable, Equatable {
     public var cleaned: String?
     public var seconds: Double
     public var app: String
-    public var inserted: Bool?
+    // The installed reader requires a Bool under "inserted" on every line, even on rollback.
+    private var recordedInserted: Bool
+    private var uncertain: Bool?
+    public var inserted: Bool? {
+        get { uncertain == true ? nil : recordedInserted }
+        set { recordedInserted = newValue ?? false; uncertain = newValue == nil ? true : nil }
+    }
+    private enum CodingKeys: String, CodingKey {
+        case date, raw, cleaned, seconds, app, recordedInserted = "inserted", uncertain
+    }
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        let value = try fields.decodeIfPresent(Bool.self, forKey: .recordedInserted)
+        let uncertain = try fields.decodeIfPresent(Bool.self, forKey: .uncertain)
+        self.init(date: try fields.decode(Date.self, forKey: .date),
+                  raw: try fields.decode(String.self, forKey: .raw),
+                  cleaned: try fields.decodeIfPresent(String.self, forKey: .cleaned),
+                  seconds: try fields.decode(Double.self, forKey: .seconds),
+                  app: try fields.decode(String.self, forKey: .app),
+                  inserted: uncertain == true ? nil : value)
+    }
     public init(date: Date = Date(), raw: String, cleaned: String? = nil, seconds: Double, app: String, inserted: Bool?) {
-        self.date = date; self.raw = raw; self.cleaned = cleaned; self.seconds = seconds; self.app = app; self.inserted = inserted
+        self.date = date; self.raw = raw; self.cleaned = cleaned; self.seconds = seconds; self.app = app
+        recordedInserted = inserted ?? false
+        uncertain = inserted == nil ? true : nil
     }
     /// What went into the app: the cleaned text when there is one, else the raw.
     public var text: String { cleaned ?? raw }

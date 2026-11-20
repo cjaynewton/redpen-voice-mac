@@ -129,14 +129,20 @@ enum MeetingNotes {
         return d.withUnsafeBytes { raw in raw.bindMemory(to: Int16.self).map { Float(Int16(littleEndian: $0)) / 32768 } }
     }
 
+    /// A stopped write can leave half of the last sample. Keep every complete sample.
+    /// A nonempty track with no complete sample cannot be treated as recorded silence.
+    private static func sampleCount(_ h: FileHandle) throws -> Int {
+        let bytes = try h.seekToEnd()
+        guard bytes != 1, let count = Int(exactly: bytes) else { throw CocoaError(.fileReadCorruptFile) }
+        return MeetingManifest.samples(bytes: count)
+    }
+
     /// One track as timed lines, in seconds from the meeting's start. `done` hears seconds finished.
     static func transcribe(_ track: URL, offset: Double, engine: Transcriber, config: Config, limit: Double? = nil, done: (Double) -> Void) async throws -> (lines: [MeetingSegment], peak: Float) {
         let h = try FileHandle(forReadingFrom: track)
         defer { try? h.close() }
         let rate = MeetingManifest.rate
-        let bytes = try h.seekToEnd()
-        guard bytes.isMultiple(of: 2), let count = Int(exactly: bytes) else { throw CocoaError(.fileReadCorruptFile) }
-        let saved = MeetingManifest.samples(bytes: count)
+        let saved = try sampleCount(h)
         let total = limit.map { min(saved, max(0, Int($0 * Double(rate)))) } ?? saved
         let piece = Int(pieceSeconds * Double(rate)), search = Int(searchSeconds * Double(rate))
         var at = 0, out: [MeetingSegment] = [], loudest: Float = 0
@@ -181,6 +187,7 @@ enum MeetingNotes {
             let file = try AVAudioFile(forWriting: temp, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
             let h = try FileHandle(forReadingFrom: track)
             defer { try? h.close() }
+            let saved = try sampleCount(h)
             let step = Int(rate) * 30
             guard offset.isFinite, abs(offset * rate) < Double(Int.max) else { throw CocoaError(.fileReadCorruptFile) }
             let shift = Int((offset * rate).rounded())
@@ -197,10 +204,10 @@ enum MeetingNotes {
                 try append([Float](repeating: 0, count: n)); padding -= n
             }
             var at = max(0, -shift)
-            let total = limit.map { max(0, Int($0 * rate)) } ?? Int.max
+            let total = limit.map { min(saved, max(0, Int($0 * rate))) } ?? saved
             while at < total {
                 let s = try read(h, from: at, count: min(step, total - at))
-                if s.isEmpty { break }
+                guard !s.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
                 try append(s)
                 at += s.count
             }

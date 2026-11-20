@@ -54,7 +54,7 @@ public struct EnterSend: Sendable {
     }
 
     private var armedUntil = 0.0
-    private var waiting: (id: Int, deadline: Double, code: Int, long: Bool)?
+    private var waiting: (id: Int, deadline: Double, code: Int)?
     private var held: Set<Int> = []
     private var nextID = 0
     /// The flags of the right-hand talk keys, set when the talk keys change.
@@ -82,7 +82,7 @@ public struct EnterSend: Sendable {
         }
         guard armed(now: now), !repeated else { return .pass }
         nextID += 1
-        waiting = (nextID, now + Self.cap, code, false)
+        waiting = (nextID, now + Self.cap, code)
         held.insert(code)
         return .hold(id: nextID)
     }
@@ -93,7 +93,7 @@ public struct EnterSend: Sendable {
         return .swallow
     }
 
-    /// The words are in, the dictation can't use the press, or the cap came: the key to send (the one you pressed),
+    /// The words are in or the dictation can't use the press: the key to send (the one you pressed),
     /// exactly once for each held press.
     public mutating func release(id: Int) -> Int? {
         guard let w = waiting, w.id == id else { return nil }
@@ -105,7 +105,7 @@ public struct EnterSend: Sendable {
     /// than pressing Enter again, so if they never all go in, the press is dropped. A second Enter still sends at once.
     public mutating func waitLonger(id: Int, now: Double, for length: Double = LongTalk.enterWait) -> Bool {
         guard let w = waiting, w.id == id else { return false }
-        waiting = (w.id, now + length, w.code, true)
+        waiting = (w.id, now + length, w.code)
         return true
     }
 
@@ -121,6 +121,21 @@ public struct EnterSend: Sendable {
         guard let w = waiting, w.id == id, now >= w.deadline - 0.001 else { return false }
         waiting = nil
         return true
+    }
+
+    public static func wordsAtCaret(_ words: String, text: String, caret: NSRange) -> Bool {
+        guard caret.length == 0, let location = Range(caret, in: text)?.lowerBound else { return false }
+        let before = BoxText.normalized(String(text[..<location]))
+        let next = location < text.endIndex ? text[location] : nil
+        // Whole dictations can be fitted mid-sentence; live pieces retain their original case.
+        let fitted = Fit.text(words, before: "x ", after: next, keep: [])
+        let candidates = [BoxText.normalized(words), BoxText.normalized(fitted)]
+        for candidate in candidates where !candidate.isEmpty && before.hasSuffix(candidate) {
+            guard let first = candidate.first else { continue }
+            let preceding = before.dropLast(candidate.count).last
+            if !(first.isLetter || first.isNumber) || preceding.map({ !$0.isLetter && !$0.isNumber }) != false { return true }
+        }
+        return false
     }
 
     /// The bar while a held Enter waits.

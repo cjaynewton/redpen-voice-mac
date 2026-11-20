@@ -7,10 +7,12 @@ import VoiceCore
 /// First through Accessibility (replace the selection, which is empty at a plain cursor), checked by reading the
 /// cursor back; when an app says yes and does nothing, the text is typed instead, as key events.
 enum Insert {
+    typealias ExpectedEdit = (element: AXUIElement, before: String, range: NSRange, inserted: String, expected: String)
+
     /// `joining`: the dictation this text belongs to, when it is typed in pieces, so Take back removes all of it.
-    @MainActor static func text(_ text: String, joining: Int? = nil, confirmed: Bool = false, while still: () async -> Bool = { true }) async -> Bool {
+    @MainActor static func text(_ text: String, joining: Int? = nil, confirmed: Bool = false,
+                                onExpectedEdit: ((ExpectedEdit) -> Void)? = nil, while still: () async -> Bool = { true }) async -> Bool {
         typedSome = false; typedCount = 0; typedPadding = 0; unconfirmed = false; lastEdit = nil; draftAttempt = nil; observedInsertion = false
-        pendingEdit = nil
         guard !text.isEmpty else { return true }  // nothing to type; replacing the selection with "" would delete it
         guard EditBoundary.shared.begin() else { return false }
         var posting = true
@@ -44,7 +46,7 @@ enum Insert {
         if confirmed, expected == nil { Log.note("insert: draft target unreadable, not typed"); return false }
         if confirmed, let oldValue, let oldRange {
             draftAttempt = (el, .init(before: oldValue, range: oldRange, text: padded))
-            if let expected { pendingEdit = (el, oldValue, oldRange, padded, expected) }
+            if let expected { onExpectedEdit?((el, oldValue, oldRange, padded, expected)) }
         }
         func recordEdit(_ inserted: String) {
             guard let oldValue, let oldRange, oldRange.location <= oldValue.utf16.count,
@@ -298,27 +300,31 @@ enum Insert {
             range = FinishInBox.caretPastSelection(found)
             Log.note("finish typing: text was selected, the words go in after the selection")
         }
-        let ok = await text(words, joining: joining, confirmed: true, while: guarded)
+        var sentEdit: ExpectedEdit?
+        let ok = await text(words, joining: joining, confirmed: true, onExpectedEdit: { sentEdit = $0 }, while: guarded)
         if ok { finishVerified = true; return true }
         finishUncertain = observedInsertion || typedSome || unconfirmed
         let first = value(element)
         // Your key or click stops the confirming wait, not the typing already sent. One read of the same box
         // showing exactly the text being made counts as landed.
         func confirmRead(_ actual: String?) -> Bool {
-            guard let edit = pendingEdit, CFEqual(edit.element, element), sameTarget(),
+            guard let edit = sentEdit, CFEqual(edit.element, element),
                   FinishInBox.landedOnRead(expected: edit.expected, actual: actual) else { return false }
             unconfirmed = false
             finishUncertain = false
             finishVerified = true
-            lastEdit = (edit.element, edit.before, edit.range, edit.inserted)
-            dictation = joining
-            remember(edit.inserted, in: element, context: context, before: edit.before, range: edit.range)
-            dictation = nil
+            // A later press owns its own undo record. Its predecessor can still confirm its History result.
+            if still() {
+                lastEdit = (edit.element, edit.before, edit.range, edit.inserted)
+                dictation = joining
+                remember(edit.inserted, in: element, context: context, before: edit.before, range: edit.range)
+                dictation = nil
+            }
             Log.note("finish typing: confirmed on a later read")
             return true
         }
         if confirmRead(first) { return true }
-        if finishUncertain, sameTarget() {
+        if finishUncertain, sentEdit != nil {
             // Some editors apply the posted keys in batches. Read once more before classifying or retrying.
             try? await Task.sleep(for: .milliseconds(150))
             let later = value(element)
@@ -368,8 +374,6 @@ enum Insert {
     private static var observedInsertion = false
     /// The exact edit just sent by Voice, for the starting box's expected text. Not arbitrary text read afterward.
     private(set) static var lastEdit: (element: AXUIElement, before: String, range: NSRange, replacement: String)?
-    /// The confirmed insertion in flight: where it goes and the text the box should then read.
-    private static var pendingEdit: (element: AXUIElement, before: String, range: NSRange, inserted: String, expected: String)?
     /// Attempted AX draft or exact posted-key prefix. Never a confirmed edit record.
     private(set) static var draftAttempt: (element: AXUIElement, draft: DictationEnding.LateDraft)?
 
@@ -464,6 +468,29 @@ enum Insert {
             catch { return failed("cancelled") }
         }
         return failed("cancelled")
+    }
+
+    /// A delayed Return belongs to the field and document in which it was pressed.
+    static func returnField() -> () -> Bool {
+        guard let (element, pid) = focusedElement() else { return { false } }
+        let context = pasteContext(element)
+        return {
+            focusedElement().map { $0.1 == pid && CFEqual($0.0, element) } == true &&
+                pasteContext(element) == context
+        }
+    }
+
+    /// A held Return is posted after the editor settles. Bind it to the actual complete
+    /// words, field, document and caret at the ending, then recheck at the posting boundary.
+    static func verifiedReturnTarget(_ checked: String) -> (() -> Bool)? {
+        guard let (element, pid) = focusedElement(), let text = value(element), let caret = selectedRange(element),
+              EnterSend.wordsAtCaret(checked, text: text, caret: caret) else { return nil }
+        let context = pasteContext(element)
+        return {
+            focusedElement().map { $0.1 == pid && CFEqual($0.0, element) } == true &&
+                pasteContext(element) == context && selectedRange(element) == caret &&
+                value(element).map { FinishInBox.exact(text, $0) } == true
+        }
     }
 
     /// A web app can reuse the focused element when switching conversations.
@@ -569,13 +596,13 @@ enum Insert {
     /// bringing it forward, never by typing keys into a window behind. Only the known words right before that box's
     /// cursor, only while it reads as Voice left it, and it counts only when the box then reads as expected. Tried
     /// once: when nothing changed, the cursor goes back, so a key pressed there later can't replace a selection.
-    @MainActor static func takeBack(_ typed: String, expectedBox: String, from el: AXUIElement, ownedRange: NSRange? = nil,
+    @MainActor static func takeBack(_ typed: String, expectedBox: String, from el: AXUIElement,
                                      while still: () -> Bool) async -> Bool {
         lastEdit = nil
         guard still(), let before = value(el), let cursor = selectedRange(el),
-              let owned = ownedRange ?? FinishInBox.span(of: typed, in: before),
+              let owned = FinishInBox.span(of: typed, in: before),
               let edit = DraftReplacement(expectedBox: expectedBox, actual: before,
-                  cursor: NSRange(location: NSMaxRange(owned), length: 0), draft: typed, replacement: "", exactRange: owned, proven: ownedRange != nil) else { return false }
+                  cursor: NSRange(location: NSMaxRange(owned), length: 0), draft: typed, replacement: "", exactRange: owned) else { return false }
         var words = CFRange(location: edit.range.location, length: edit.range.length)
         guard let range = AXValueCreate(.cfRange, &words) else { return false }
         let selected = AXUIElementSetAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, range) == .success
@@ -648,7 +675,8 @@ enum Insert {
               value(l.element).map({ FinishInBox.exact($0, l.expected) }) == true else {
             return "The box or cursor changed, use Command-Z"
         }
-        let removed = await takeBack(l.text, expectedBox: l.expected, from: l.element, ownedRange: l.range, while: safe)
+        let removed = await replaceDraft(l.text, with: "", expectedBox: l.expected, in: l.element,
+                                         exactRange: l.range, proven: true, while: safe)
         last = nil
         return removed ? nil : "Could not verify the edit, check the box"
     }

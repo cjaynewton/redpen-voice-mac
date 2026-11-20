@@ -3,7 +3,7 @@ import VoiceCore
 
 /// Holds a plain Enter while Voice is armed (D-1008) and sends it later. The only tap in Voice that keeps a key from
 /// the app in front, so it is careful: it is armed only while a dictation runs or finishes, the arming runs out by
-/// itself when Voice stops renewing it, and every held Enter goes out exactly once.
+/// itself when Voice stops renewing it, and a held Enter can be posted only once.
 /// Both the main-thread send and the tap backstop respect the active edit's posting boundary.
 /// Confirmation waits do not delay Return; a Delete and its retype stay together.
 final class EnterSendTap: @unchecked Sendable {
@@ -44,12 +44,19 @@ final class EnterSendTap: @unchecked Sendable {
     }
 
     func arm(for length: Double = EnterSend.armLength) { lock.lock(); rules.arm(now: Self.now, for: length); lock.unlock() }
-    func disarm() { lock.lock(); rules.disarm(); lock.unlock() }
+    func disarm() { lock.withLock { rules.disarm() } }
+
+    func waitingID(disarming: Bool = false) -> Int? {
+        lock.withLock {
+            if disarming { rules.disarm() }
+            return rules.waitingID
+        }
+    }
 
     /// Sends a held press on the main thread after `delay` (the words are in, or Voice can't use it). Nothing when it
     /// already went.
-    func release(_ id: Int, after delay: Double = 0, why: String) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [self] in send(id, why: why) { $0.release(id: id) } }
+    func release(_ id: Int, after delay: Double = 0, why: String, while valid: @escaping () -> Bool = { true }) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [self] in send(id, why: why, valid: valid) { $0.release(id: id) } }
     }
 
     /// A long talk (D-1023): the held press waits up to a minute for the words, and is dropped there, never sent. The
@@ -164,13 +171,15 @@ final class EnterSendTap: @unchecked Sendable {
     }
 
     /// Posts the held key once, if `take` still finds it waiting.
-    private func send(_ id: Int, why: String, take: @escaping (inout EnterSend) -> Int?) {
+    private func send(_ id: Int, why: String, valid: @escaping () -> Bool, take: @escaping (inout EnterSend) -> Int?) {
         // State invalidation and Return posting share the main actor. The backstop requests that same boundary.
         guard Thread.isMainThread else {
-            DispatchQueue.main.async { self.send(id, why: why, take: take) }
+            DispatchQueue.main.async { self.send(id, why: why, valid: valid, take: take) }
             return
         }
         EditBoundary.shared.sendWhenSafe { [self] in
+            guard waitingID() == id else { return }
+            guard valid() else { drop(id, why: "the delivery target changed"); return }
             lock.lock(); let code = take(&rules); lock.unlock()
             guard let code, let pair = VoiceEvents.keyboardPair(key: CGKeyCode(code)) else { return }
             // The rule is consumed only at the safe boundary, not while waiting for a replacement.

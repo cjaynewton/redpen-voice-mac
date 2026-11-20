@@ -51,20 +51,43 @@ public enum MeetingFiles {
         try setMode(0o600, at: file)
     }
 
-    /// Publish a complete transcript under the first available name. A concurrent writer
-    /// can win a name between attempts, so the move itself must refuse replacement.
+    /// Choose the first available name, including when two imports finish together.
     public static func saveNewTranscript(_ text: String, preferred: URL) throws -> URL {
+        try saveNewTranscript(text, preferred: preferred) { temp, file in
+            renamex_np(temp.path, file.path, UInt32(RENAME_EXCL)) == 0 ? 0 : errno
+        }
+    }
+
+    static func saveNewTranscript(_ text: String, preferred: URL,
+                                  exclusiveRename: (URL, URL) -> Int32) throws -> URL {
         let folder = preferred.deletingLastPathComponent()
         let scratch = try self.scratch(in: folder)
         defer { try? FileManager.default.removeItem(at: scratch) }
         let temp = scratch.appendingPathComponent("transcript.txt")
-        try save(Data(text.utf8), to: temp)
+        let data = Data(text.utf8)
+        try save(data, to: temp)
         let stem = preferred.deletingPathExtension().lastPathComponent
         var index = 1
         while true {
             let file = index == 1 ? preferred : folder.appendingPathComponent("\(stem) \(index).txt")
-            if renamex_np(temp.path, file.path, UInt32(RENAME_EXCL)) == 0 { return file }
-            let error = errno
+            var error = exclusiveRename(temp, file)
+            if error == 0 { return file }
+            if error == ENOTSUP || error == EOPNOTSUPP {
+                // exFAT rejects exclusive rename. Reserve the name before writing there.
+                let fd = open(file.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+                if fd >= 0 {
+                    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+                    do {
+                        try handle.write(contentsOf: data)
+                        try handle.close()
+                        return file
+                    } catch {
+                        try? FileManager.default.removeItem(at: file)
+                        throw error
+                    }
+                }
+                error = errno
+            }
             guard error == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO) }
             index += 1
         }

@@ -15,7 +15,10 @@ public enum Silence {
 
     public static func clean(_ text: String, peak: Float) -> String {
         // Only documented noise descriptions are removable. Bracketed speech and numbers are meaningful.
-        let label = #"(?:music|upbeat music|background music|loud sound|applause|laughter|silence|inaudible|cough(?:ing)?|sigh(?:s|ing)?|noise|background noise)"#
+        let modifier = #"(?:soft|loud|faint|distant|background|upbeat|quiet)"#
+        let action = #"(?:laugh(?:s|ter|ing)?|cough(?:s|ing)?|sigh(?:s|ing)?|clap(?:s|ping)?|click(?:s|ing)?|beep(?:s|ing)?|ring(?:s|ing)?|breath(?:s|ing)?)"#
+        let sound = #"(?:music(?: playing)?|applause|silence|inaudible|blank_audio|sound[s]?|noise[s]?|typing|keyboard(?: click(?:s|ing)?| typing)?|clear(?:s|ing)? throat|"# + action + ")"
+        let label = "(?:" + modifier + #"\s+)*"# + sound
         let pattern = #"(?i)(?:\*\s*"# + label + #"\s*\*|\[\s*"# + label + #"\s*\]|\(\s*"# + label + #"\s*\))"#
         var out = text.replacingOccurrences(of: pattern, with: " ", options: .regularExpression)
         out = out.replacingOccurrences(of: #"\s{2,}"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespaces)
