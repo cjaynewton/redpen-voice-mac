@@ -111,6 +111,19 @@ final class TextShapeTests: XCTestCase {
               "1. book room number two for Friday.\n2. call the client.")
     }
 
+    func testOrdinalSubjectsAndAmbiguousSentenceBoundariesStayInProse() {
+        check("The results are in. First, second, and third all went to Canada.")
+        check("Good news! First, second, and third quarter numbers are up.")
+        check("Two things before 9 a.m. Monday. Print the deck and leave it on the table.")
+        for title in ["Dr.", "Mr.", "St.", "Prof.", "J."] {
+            check("Two things for " + title + " Smith. Call him.")
+        }
+        check("We have two points. Great game. See you Monday.")
+        check("We sold two things. Did you see it but I missed it? Thanks.")
+        check("Number one seed Kansas won. Number two seed Duke lost.")
+        check("The first question, I think, was fair. The second question, less so.")
+    }
+
     func testDeclarationPunctuationAndScores() {
         check("I have two items at 2.5 kg. Bring them.")
         check("Two steps at 9 a.m. Print the deck.")
