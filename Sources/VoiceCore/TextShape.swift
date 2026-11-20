@@ -80,6 +80,8 @@ public enum TextShape {
         #"\b(?:out[ \t]+of|when[ \t]+(?:i|we)[ \t]+say)[ \t]+$"#, caseInsensitive: true
     )
     private static let meridiemEnd = regex(#"[ap]\.?m\.?$"#, caseInsensitive: true)
+    private static let weekdayAttachment = regex(#"^[ \t]+on[ \t]+"# + weekday + #"\b"#, caseInsensitive: true)
+    private static let timeLead = regex(#"\bat[ \t]+$"#, caseInsensitive: true)
     private static let correctionEnd = regex(#"^[ \t]*(?:[.!?,;:\n]|$)"#)
     private static let afterClockSentence = regex(#"^[ \t]+\p{Lu}"#)
     private static let transition = regex(#"\b(?:and[ \t]+then|but(?=[ \t]+(?:i|we|you)\b))[ \t]+"#, caseInsensitive: true)
@@ -114,7 +116,10 @@ public enum TextShape {
                   Meaning.negationCount(clause) == 0,
                   matches(ambiguousCorrectionPrefix, in: prefix).isEmpty,
                   newHasMeridiem || matches(meridiemEnd, in: old).isEmpty else { return false }
-            return !matches(correctionEnd, in: suffix).isEmpty ||
+            // A named day can complete a corrected appointment time.
+            let timeOnDay = (newHasMeridiem || !matches(timeLead, in: prefix).isEmpty)
+                && !matches(weekdayAttachment, in: suffix).isEmpty
+            return timeOnDay || !matches(correctionEnd, in: suffix).isEmpty ||
                 (newHasMeridiem && new.last == "." && !matches(afterClockSentence, in: suffix).isEmpty)
         }), let range = Range(match.range, in: text) {
             text.replaceSubrange(range, with: capture(2, from: match, in: text))

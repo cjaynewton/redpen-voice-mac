@@ -3,6 +3,7 @@ import XCTest
 
 final class TextShapeTests: XCTestCase {
     func testCorrectionsKeepOnlyTheReplacementValue() {
+        check("Meet at 3 actually 4pm on Tuesday.", "Meet at 4pm on Tuesday.")
         check("Meet at 5, actually 6pm.", "Meet at 6pm.")
         check("Meet at 4:15 p.m., no, wait, 5:30 p.m.", "Meet at 5:30 p.m.")
         check("Send on Friday, sorry, Saturday.", "Send on Saturday.")

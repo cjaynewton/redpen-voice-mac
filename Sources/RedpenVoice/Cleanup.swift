@@ -74,42 +74,9 @@ enum Cleanup {
         tokenizer.string = prose
         let sentences = tokenizer.tokens(for: prose.startIndex..<prose.endIndex)
         guard sentences.count > 1 else { return prose }
-        // Give the model a bounded choice in each part of the passage. An unconstrained
-        // array of sentence numbers sometimes just enumerates the whole dictation.
-        let sectionCount = min(sentences.count, wordCount < 240 ? 3 : 4 + (wordCount - 240) / 240)
-        let regionCount = sectionCount - 1
-        var regions = Array(repeating: [Int](), count: regionCount)
-        var offsets = [Int]()
-        var previousLength = 0
-        var wordsSeen = 0
-        for (index, range) in sentences.enumerated() {
-            offsets.append(wordsSeen)
-            let length = prose[range].split(whereSeparator: \.isWhitespace).count
-            if previousLength > 2, length > 2, min(wordsSeen, wordCount - wordsSeen) >= min(40, wordCount / 8) {
-                let region = min(regionCount - 1, wordsSeen * regionCount / wordCount)
-                regions[region].append(index)
-            }
-            wordsSeen += length
-            previousLength = length
-        }
-        // Present the strongest alternatives together. An introduction and a closing can
-        // be short; the middle of a spoken explanation usually needs more space.
-        let choices = regions.enumerated().compactMap { index, region -> [Int]? in
-            guard !region.isEmpty else { return nil }
-            let center: Double
-            if index == regionCount - 1, regionCount > 1 {
-                // Reserve a short closing thought.
-                center = 1 - 0.5 / Double(sectionCount)
-            } else {
-                center = Double(index + 1) / Double(sectionCount)
-            }
-            let ranked = region.sorted { abs(Double(offsets[$0]) / Double(wordCount) - center)
-                                 < abs(Double(offsets[$1]) / Double(wordCount) - center) }
-            // A short menu avoids burying a strong transition in dozens of sentence IDs.
-            return Array(ranked.prefix(3))
-        }
+        let choices = paragraphChoices(in: prose, sentences: sentences, wordCount: wordCount)
         guard !choices.isEmpty else { return prose }
-        let labels = ["A", "B", "C"]
+        let labels = ["A", "B"]
         let properties = choices.enumerated().map { index, region in
             let purpose: String
             if index == 0 { purpose = "Where does the speaker finish the introduction and start developing the point?" }
@@ -164,5 +131,48 @@ enum Cleanup {
             return prose
         }
         return proposal
+    }
+
+    private static func paragraphChoices(in prose: String, sentences: [Range<String.Index>], wordCount: Int) -> [[Int]] {
+        // Give the model a bounded choice in each part of the passage. An unconstrained
+        // array of sentence numbers sometimes just enumerates the whole dictation.
+        let sectionCount = min(sentences.count, wordCount < 240 ? 3 : 4 + (wordCount - 240) / 240)
+        let regionCount = sectionCount - 1
+        var regions = Array(repeating: [Int](), count: regionCount)
+        var offsets = [Int]()
+        var previousLength = 0
+        var earlierLength = 0
+        var wordsSeen = 0
+        for (index, range) in sentences.enumerated() {
+            offsets.append(wordsSeen)
+            let length = prose[range].split(whereSeparator: \.isWhitespace).count
+            // Keep consecutive speech fragments with the thought they qualify.
+            let continuesSentence = prose[range].trimmingCharacters(in: .whitespaces).lowercased()
+                .hasPrefix("because ")
+            if max(previousLength, length) >= 10, previousLength + earlierLength >= 10, !continuesSentence,
+               min(wordsSeen, wordCount - wordsSeen) >= min(40, wordCount / 8) {
+                let region = min(regionCount - 1, wordsSeen * regionCount / wordCount)
+                regions[region].append(index)
+            }
+            wordsSeen += length
+            earlierLength = previousLength
+            previousLength = length
+        }
+        // Present the strongest alternatives together. An introduction and a closing can
+        // be short; the middle of a spoken explanation usually needs more space.
+        return regions.enumerated().compactMap { index, region -> [Int]? in
+            guard !region.isEmpty else { return nil }
+            let center: Double
+            if index == regionCount - 1, regionCount > 1 {
+                // Reserve a short closing thought.
+                center = 1 - 0.5 / Double(sectionCount)
+            } else {
+                center = Double(index + 1) / Double(sectionCount)
+            }
+            let ranked = region.sorted { abs(Double(offsets[$0]) / Double(wordCount) - center)
+                                 < abs(Double(offsets[$1]) / Double(wordCount) - center) }
+            // A short menu avoids burying a strong transition in dozens of sentence IDs.
+            return Array(ranked.prefix(2))
+        }
     }
 }
