@@ -257,7 +257,8 @@ final class HUD {
         if observesEvents { StartTrace.note(.barOrdered, gesture: traceID, value: panel.isVisible ? 1 : 0) }
     }
 
-    func writing(_ note: String = "") {
+    func writing(_ note: String = "", showNotice: Bool = false) {
+        box.showsWritingNotice = showNotice
         listeningActive = false
         wordAction = nil; waitAction = nil; dismissedQuestion = false; box.choices = []
         hideAt?.cancel(); box.menuOpen = false
@@ -268,10 +269,10 @@ final class HUD {
         let message = "That hold didn’t record. Release the key and try again."
         guard box.state == .writing else { flash(message, for: 3); return }
         guard box.message != message else { return }
-        let previous = box.message
-        writing(message)
+        let previous = box.message, wasVisible = box.showsWritingNotice
+        writing(message, showNotice: true)
         schedule(after: 3) { hud in
-            if hud.box.state == .writing, hud.box.message == message { hud.writing(previous) }
+            if hud.box.state == .writing, hud.box.message == message { hud.writing(previous, showNotice: wasVisible) }
         }
     }
 
@@ -513,6 +514,14 @@ final class HUD {
             captures.append(["file": url.lastPathComponent, "width": hud.panel.frame.width,
                              "height": hud.panel.frame.height, "visible": hud.wantsVisible])
         }
+        hud.writing(EnterSend.waitingNote)
+        hud.blockedHoldNotice()
+        check("blocked hold visibly explains it did not record", hud.box.state == .writing && hud.box.shownMessage.contains("didn’t record"))
+        hud.blockedHoldNotice()
+        hud.hideAt?.perform()
+        check("blocked hold restores the waiting Enter detail", hud.box.state == .writing && hud.box.message == EnterSend.waitingNote)
+        hud.writing("Still writing. Quit again for options.", showNotice: true)
+        check("timeout quit options visible with closed controls", !hud.box.menuOpen && hud.box.shownMessage.contains("Quit again"))
         hud.rest(); check("idle hidden by default", !hud.wantsVisible && !hud.panel.isVisible)
         check("panel cannot steal text focus", !hud.panel.canBecomeKey && !hud.panel.canBecomeMain)
         hud.show("", level: true); capture("trial-bottom-listening")

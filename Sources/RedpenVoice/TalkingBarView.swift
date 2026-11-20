@@ -56,9 +56,10 @@ final class TalkingBarView: NSView {
             if !menuOpen { return "" }
             if message.range(of: #"^(\d+ words?|Hands-free · (\d+ words? · )?tap .+ to stop)$"#, options: .regularExpression) != nil { return "" }
         }
-        if state == .writing && !menuOpen { return "" }
+        if state == .writing && !menuOpen && !showsWritingNotice { return "" }
         return message
     }
+    var showsWritingNotice = false
     var menuOpen = false
     var message = ""
     var success = false

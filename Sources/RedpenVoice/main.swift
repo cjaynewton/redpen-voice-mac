@@ -910,7 +910,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard dictationQuit.timeout() else { return }
         quitDeadline = nil
         NSApp.reply(toApplicationShouldTerminate: false)
-        hud.writing("Still writing. Quit again for options.")
+        hud.writing("Still writing. Quit again for options.", showNotice: true)
     }
 
     private var updateWatch: AnyCancellable?
