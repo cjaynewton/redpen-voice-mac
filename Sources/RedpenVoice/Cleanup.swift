@@ -66,38 +66,84 @@ enum Cleanup {
         return shaped
     }
 
-    @Generable
-    fileprivate struct ParagraphPlan {
-        @Guide(description: "Ascending sentence numbers after which to place a blank line. Empty if no break is needed.")
-        var breakAfter: [Int]
-    }
-
     static func paragraphs(_ prose: String) async -> String {
-        guard prose.split(whereSeparator: \.isWhitespace).count > 120,
+        let wordCount = prose.split(whereSeparator: \.isWhitespace).count
+        guard wordCount > 120,
               !prose.contains(where: \.isNewline), !Meaning.containsListPrefix(prose), isAvailable else { return prose }
         let tokenizer = NLTokenizer(unit: .sentence)
         tokenizer.string = prose
         let sentences = tokenizer.tokens(for: prose.startIndex..<prose.endIndex)
         guard sentences.count > 1 else { return prose }
+        // Give the model a bounded choice in each part of the passage. An unconstrained
+        // array of sentence numbers sometimes just enumerates the whole dictation.
+        let sectionCount = min(sentences.count, wordCount < 240 ? 3 : 4 + (wordCount - 240) / 240)
+        let regionCount = sectionCount - 1
+        var regions = Array(repeating: [Int](), count: regionCount)
+        var offsets = [Int]()
+        var previousLength = 0
+        var wordsSeen = 0
+        for (index, range) in sentences.enumerated() {
+            offsets.append(wordsSeen)
+            let length = prose[range].split(whereSeparator: \.isWhitespace).count
+            if previousLength > 2, length > 2, min(wordsSeen, wordCount - wordsSeen) >= min(40, wordCount / 8) {
+                let region = min(regionCount - 1, wordsSeen * regionCount / wordCount)
+                regions[region].append(index)
+            }
+            wordsSeen += length
+            previousLength = length
+        }
+        // Present the strongest alternatives together. An introduction and a closing can
+        // be short; the middle of a spoken explanation usually needs more space.
+        let choices = regions.enumerated().compactMap { index, region -> [Int]? in
+            guard !region.isEmpty else { return nil }
+            let center: Double
+            if index == regionCount - 1, regionCount > 1 {
+                // Reserve a short closing thought.
+                center = 1 - 0.5 / Double(sectionCount)
+            } else {
+                center = Double(index + 1) / Double(sectionCount)
+            }
+            let ranked = region.sorted { abs(Double(offsets[$0]) / Double(wordCount) - center)
+                                 < abs(Double(offsets[$1]) / Double(wordCount) - center) }
+            // A short menu avoids burying a strong transition in dozens of sentence IDs.
+            return Array(ranked.prefix(3))
+        }
+        guard !choices.isEmpty else { return prose }
+        let labels = ["A", "B", "C"]
+        let properties = choices.enumerated().map { index, region in
+            let purpose: String
+            if index == 0 { purpose = "Where does the speaker finish the introduction and start developing the point?" }
+            else if index == choices.count - 1 { purpose = "Where does the speaker start wrapping up, asking a closing question or giving a next step?" }
+            else { purpose = "Where does the speaker turn to the next major aspect of the discussion?" }
+            let options = zip(labels, region).map { label, sentence in "\(label) = start at S\(sentence + 1)" }
+            return DynamicGenerationSchema.Property(name: "transition\(index + 1)", description: ([purpose] + options).joined(separator: " "),
+                schema: .init(type: String.self, guides: [.anyOf(Array(labels.prefix(region.count)) + ["none"])]))
+        }
+        let root = DynamicGenerationSchema(name: "TopicChanges", properties: properties)
         let prompt = sentences.enumerated().map { index, sentence in
-            "\(index + 1). \(prose[sentence].trimmingCharacters(in: .whitespaces))"
+            "[S\(index + 1)] \(prose[sentence].trimmingCharacters(in: .whitespaces))"
         }.joined(separator: "\n")
         let session = LanguageModelSession(instructions: """
-            Each numbered line is a sentence from one block of prose. Choose which sentences should be followed \
-            by a blank line at a change of subject. Group related sentences, including a claim with its explanation. \
-            For a few minutes of speech, aim for a few substantial paragraphs. Avoid one-sentence blocks \
-            unless they clearly stand alone. Return only sentence numbers, in ascending order. \
-            Leave out the final sentence number. Use an empty list if the prose should remain one paragraph.
+            Read this spoken passage and choose where its main paragraphs start. Each response field covers \
+            one part of the passage. Select the option for the sentence where the speaker turns to a new point. Keep \
+            a question with its answer and an example with its explanation. Choose none when there is no turn.
             """)
-        guard let plan = try? await session.respond(to: prompt, generating: ParagraphPlan.self,
-                                                    options: GenerationOptions(temperature: 0)).content else {
+        let selected: [Int]
+        do {
+            let schema = try GenerationSchema(root: root, dependencies: [])
+            let plan = try await session.respond(to: prompt, schema: schema, options: GenerationOptions(temperature: 0)).content
+            selected = try choices.enumerated().compactMap { index, region in
+                let label = try plan.value(String.self, forProperty: "transition\(index + 1)")
+                return zip(labels, region).first { $0.0 == label }?.1
+            }
+        } catch {
             Log.note("cleanup: paragraph-rejected")
             return prose
         }
 
         var proposal = ""
         var start = prose.startIndex
-        for number in plan.breakAfter {
+        for number in selected {
             guard (1..<sentences.count).contains(number),
                   let last = prose[sentences[number - 1]].lastIndex(where: { !$0.isWhitespace }) else {
                 Log.note("cleanup: paragraph-rejected")
