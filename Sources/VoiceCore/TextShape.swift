@@ -13,7 +13,7 @@ public enum TextShape {
     /// in the comparison so the caller can check their order relative to the speaker's words.
     static func validationPair(raw: String, candidate: String) -> (source: String, candidate: String)? {
         let candidateMarkers = printedMarkers(in: candidate)
-        guard !candidateMarkers.isEmpty else { return (corrected(raw), candidate) }
+        guard !candidateMarkers.isEmpty else { return (removeLoneBullet(from: corrected(raw)), candidate) }
         let source = apply(raw)
         guard printedMarkers(in: source) == candidateMarkers else { return nil }
         return (source, candidate)
@@ -194,12 +194,19 @@ public enum TextShape {
                 guard !split.prefix.isEmpty else { return nil }
                 items[items.count - 1] = split.prefix
                 items.append(split.sentence)
-            } else if adjacent, index == markers.count - 1, items.first?.last == "?" {
+            } else if index == markers.count - 1, items.first?.last == "?" {
                 let extent = requestAndContext(in: item)
                 items.append(extent.request)
                 trailing = extent.context
             } else {
                 items.append(item)
+            }
+        }
+        if !adjacent, !suffix, capture(0, from: first, in: text).lowercased().hasPrefix("to the ") {
+            let answer = splitLastSentence(prefix)
+            if ["yes", "no"].contains(answer.sentence.lowercased().trimmingCharacters(in: .punctuationCharacters)) {
+                prefix = answer.prefix
+                items[0] = answer.sentence + " " + items[0]
             }
         }
         guard let list = render(prefix: prefix, items: items) else { return nil }
@@ -286,6 +293,9 @@ public enum TextShape {
 
     private static func requestAndContext(in text: String) -> (request: String, context: String) {
         let sentences = split(after: sentenceBreak, in: text)
+        if sentences.count > 1, sentences.last?.lowercased() == "yes or no?" {
+            return (sentences.dropLast().joined(separator: " "), sentences.last!)
+        }
         guard let request = sentences.firstIndex(where: { !matches(requestStart, in: $0).isEmpty }),
               let context = sentences.indices.dropFirst(request + 1)
                 .first(where: { !matches(contextStart, in: sentences[$0]).isEmpty })

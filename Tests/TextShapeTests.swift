@@ -50,6 +50,17 @@ final class TextShapeTests: XCTestCase {
               "Quick update. Call the depot.\n\n1. Ask about the gate\n2. set a reminder.")
     }
 
+    func testAnswerStaysWithItsSpokenItem() {
+        for answer in ["Yes.", "No."] {
+            check("Replies. " + answer + " To the first one, keep the receipt. Second, return the parcel.",
+                  "Replies.\n\n1. " + answer + " keep the receipt.\n2. return the parcel.")
+        }
+        check("Number one, can it wait? Number two, choose the date. Yes or no?",
+              "1. can it wait?\n2. choose the date.\n\nYes or no?")
+        XCTAssertNil(Meaning.formatChanged("- A single thought.", "A single thought."))
+        XCTAssertNotNil(Meaning.formatChanged("A single thought.", "- A single thought."))
+    }
+
     func testDeclaredCountsAndExplicitClauseBoundaries() {
         check("Three things to pack: chalk, rope, and tape.",
               "Three things to pack:\n\n1. chalk\n2. rope\n3. tape.")
