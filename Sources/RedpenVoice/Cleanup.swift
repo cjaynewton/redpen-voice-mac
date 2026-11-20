@@ -19,6 +19,23 @@ enum Cleanup {
     """
 
     static func run(_ raw: String) async -> String? {
+        if let shaped = await tidiedShape(raw) { return await paragraphs(shaped) }
+        guard let shaped = rulesFallback(raw) else { return nil }
+        return await paragraphs(shaped)
+    }
+
+    // A rejected model response is discarded in full. Start from the original dictation.
+    static func rulesFallback(_ raw: String) -> String? {
+        let shaped = TextShape.apply(Fillers.strip(raw))
+        guard Meaning.formatChanged(raw, shaped) == nil else {
+            Log.note("cleanup: rules fallback rejected")
+            return nil
+        }
+        Log.note("cleanup: rules fallback")
+        return shaped
+    }
+
+    private static func tidiedShape(_ raw: String) async -> String? {
         let wordCount = raw.split(whereSeparator: \.isWhitespace).count
         guard wordCount >= 3 else { Log.note("cleanup: too short"); return nil }
         guard isAvailable else { Log.note("cleanup: model unavailable"); return nil }
@@ -46,7 +63,7 @@ enum Cleanup {
             Log.note("cleanup: rejected shape (\(reason))")
             return nil
         }
-        return await paragraphs(shaped)
+        return shaped
     }
 
     @Generable
@@ -67,7 +84,9 @@ enum Cleanup {
         }.joined(separator: "\n")
         let session = LanguageModelSession(instructions: """
             Each numbered line is a sentence from one block of prose. Choose which sentences should be followed \
-            by a blank line at a change of subject. Return only their sentence numbers, in ascending order. \
+            by a blank line at a change of subject. Group related sentences, including a claim with its explanation. \
+            For a few minutes of speech, aim for a few substantial paragraphs. Avoid one-sentence blocks \
+            unless they clearly stand alone. Return only sentence numbers, in ascending order. \
             Leave out the final sentence number. Use an empty list if the prose should remain one paragraph.
             """)
         guard let plan = try? await session.respond(to: prompt, generating: ParagraphPlan.self,
