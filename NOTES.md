@@ -451,3 +451,10 @@
 - Preview motion uses a labelled synthetic input, never the microphone. SwiftUI's animation timeline pauses when the Settings window is not key and respects Reduce Motion. The existing TalkingBarView supplies the drawing with a Settings-only page backdrop. Its HUD default remains transparent. The first fixture revealed black rectangles on light pages; the backdrop correction removed them.
 - Debug build passed. The existing desktop fixture renderer produced all 36 screens and passed 155 HUD checks in each palette. Light/dark Floating bar screenshots were inspected. This is a small follow-through to the installed indicator, build 14.5, preserving source/GitHub alignment under D-1828. No capture, insertion, media, Config or saved-choice migration changes.
 - Meetings is the next design area, as Cedric requested. Existing local note writing, live words, pause/resume, speaker naming, source playback, retry and optional provider paths must be carried forward. A new proposal uses synthetic content, not the private June 19 meeting in older prototypes. The technical owner received the mismatch between the existing blanket local-audio copy and the syncing-folder warning; no privacy setting was changed here.
+
+## 2026-11-20 [codex] Voice bug-fix base and regression fixtures
+
+- The installed 0.12.2 build 14.5 names 8777647 in RedpenSourceCommit. bb20ac8 also changes the floating bar and media handling. The bug-fix branch starts at 8777647.
+- The installed History reader requires a Boolean inserted field in every row. An uncertain result keeps that field for rollback and records uncertainty separately.
+- A removable volume can reject exclusive rename. The synthetic fallback fixture runs competing imports against an existing edited transcript. Meeting recovery also distinguishes an unreadable track from an empty track and salvages complete samples before a trailing byte.
+- The closed Writing bar hides routine detail. Its native offscreen checks now exercise the visible blocked-hold warning, its restoration, and the quit-timeout notice. Hardware reconnect during a meeting and a permanent Whisper or Tidy hang remain unverified.
