@@ -20,6 +20,21 @@ final class TextShapeTests: XCTestCase {
         check("The fee was $5, actually $6.")
         check("It says Monday, actually 5.")
         check("No, no, please keep that.")
+        check("I can't do Friday, sorry, Monday works better.")
+        check("I can't do Friday, sorry, Monday.")
+        check("It's not Monday, actually Tuesday.")
+        check("Don't use five, no, wait, six.")
+        check("Out of ten, actually nine passed.")
+        check("The count was ten, actually nine passed.")
+        check("The count was ten, scratch that, nine passed.")
+        check("When I say ten I mean ten.")
+        check("When I say ten I mean eleven.")
+        check("Meet at 5 pm, actually 6.")
+        check("Meet at 5 p.m., no, wait, 6.")
+        check("Meet at 5 pm, actually 6 pm.", "Meet at 6 pm.")
+        check("Meet at 5 p.m., no, wait, 6 p.m. Bring the deck.",
+              "Meet at 6 p.m. Bring the deck.")
+        check("Meet at 5 p.m., no, wait, 6 p.m. works better.")
     }
 
     func testPrefixAndSuffixMarkers() {
@@ -89,6 +104,23 @@ final class TextShapeTests: XCTestCase {
         check("Number one, open the gate.")
         check("Number one, open the gate. Number three, oil the latch.")
         check("First, close the gate. Third, oil the latch.")
+        check("The first year, revenue was flat. The second year, it doubled.")
+        check("Number one, call the client. Then book room number two for Friday.")
+        check("Number one, book room number two for Friday. Number two, call the client.",
+              "1. book room number two for Friday.\n2. call the client.")
+    }
+
+    func testDeclarationPunctuationAndScores() {
+        check("I have two items at 2.5 kg. Bring them.")
+        check("Two steps at 9 a.m. Print the deck.")
+        check("Two things about the 5:30 call. It is recorded.")
+        check("The demo scored two points. The crowd was quiet. We left early.")
+        check("Two things about the 5:30 call: take notes and send them.",
+              "Two things about the 5:30 call:\n\n1. take notes\n2. send them.")
+        check("Two steps at 9 a.m. tomorrow. Print the deck. Leave it on the table.",
+              "Two steps at 9 a.m. tomorrow.\n\n1. Print the deck.\n2. Leave it on the table.")
+        check("I have two points. Check the latch. Call the depot.",
+              "I have two points.\n\n1. Check the latch.\n2. Call the depot.")
     }
 
     func testGreetingAndSpacing() {

@@ -40,9 +40,10 @@ public enum TextShape {
         cardinals.joined(separator: "|") + #")\b))"#,
         caseInsensitive: true
     )
+    private static let listNoun = "(?:thing|item|point|question|step|reason)"
     private static let countedCorrection = regex(
         #"(\b(?:"# + cardinal + #")[ \t]+)([\p{L}]+)[ \t]*[,;:]?[ \t]+(?:no[ \t]*,?[ \t]+wait|scratch[ \t]+that)\b[ \t]*[.,;:]?[ \t]*(?:actually[ \t]*,?[ \t]+)?("# +
-        cardinal + #")[ \t]+(things|items|points|questions|steps|reasons)\b"#, caseInsensitive: true
+        cardinal + #")[ \t]+("# + listNoun + #"s)\b"#, caseInsensitive: true
     )
     private static let greetingPattern = regex(
         #"^(?i:hi|hey|hello|dear)(?:,)?[ \t]+(\p{Lu}[\p{L}’'\p{M}-]*(?:[ \t]+\p{Lu}[\p{L}’'\p{M}-]*){0,2})([!,:?]|\.(?!\.))(?=\s|$)"#
@@ -51,11 +52,19 @@ public enum TextShape {
     private static let explicitMarker = regex(
         #"\b(?:number[ \t]+("# + cardinal + #")(?![\p{L}\p{N}’'/-]|[.,:][0-9]|[ \t]+(?:hundred|thousand|million|billion)\b)|("# +
         ordinal + #")(?:[ \t]+one)?(?=[ \t]*[,:;])|(?:(?:and|to)[ \t]+)?the[ \t]+("# +
-        ordinal + #")[ \t]+([\p{L}]+)(?:(?:[ \t]+is[ \t]+that)\b|(?=[ \t]*[,:;])))[ \t]*[.,:;]?"#,
+        ordinal + #")[ \t]+(?:one|"# + listNoun + #")\b(?:(?:[ \t]+is[ \t]+that)\b|(?=[ \t]*[,:;])))[ \t]*[.,:;]?"#,
         caseInsensitive: true
     )
+    // Decimal and clock punctuation can occur inside a declaration. A meridiem
+    // can also end the declaration, so prefer the first complete boundary.
     private static let declaration = regex(
-        #"\b("# + cardinal + #")[ \t]+(?:things|items|points|questions|steps|reasons)\b([^.!?;:\n]*[.:]|\n)"#,
+        #"\b("# + cardinal + #")[ \t]+("# + listNoun + #"s)\b"# +
+        #"(?:[^.!?;:\n]|[.:](?=[0-9])|(?<=\b[ap])\.(?=m\.)|(?<=\b[ap]\.m)\.)*?"# +
+        #"(?:(?<!\b[ap]\.m)\.(?=\s|$)|(?<=\b[ap]\.m)\.(?=[ \t]*(?-i:\p{Lu})|\n|$)|:(?![0-9])|\n)"#,
+        caseInsensitive: true
+    )
+    private static let pointsLead = regex(
+        #"(?:^|[.!?:;,\n])[ \t]*(?:(?:i|we)[ \t]+(?:have(?:[ \t]+got)?|(?:want|need|have)[ \t]+to[ \t]+(?:make|cover))|(?:i|we)['’]ve[ \t]+got|(?:here|there)[ \t]+are)[ \t]+$"#,
         caseInsensitive: true
     )
     private static let bulletPrefix = regex(#"(?m)^[ \t]*(?:[-*+•][ \t]+)+"#)
@@ -67,6 +76,12 @@ public enum TextShape {
         caseInsensitive: true
     )
     private static let weekdayValue = regex("^" + weekday + "$", caseInsensitive: true)
+    private static let ambiguousCorrectionPrefix = regex(
+        #"\b(?:out[ \t]+of|when[ \t]+(?:i|we)[ \t]+say)[ \t]+$"#, caseInsensitive: true
+    )
+    private static let meridiemEnd = regex(#"[ap]\.?m\.?$"#, caseInsensitive: true)
+    private static let correctionEnd = regex(#"^[ \t]*(?:[.!?,;:\n]|$)"#)
+    private static let afterClockSentence = regex(#"^[ \t]+\p{Lu}"#)
     private static let transition = regex(#"\b(?:and[ \t]+then|but(?=[ \t]+(?:i|we|you)\b))[ \t]+"#, caseInsensitive: true)
     private static let reasonStart = regex(#"^so[ \t]+"#, caseInsensitive: true)
     private static let followUpStart = regex(#"^and[ \t]+"#, caseInsensitive: true)
@@ -84,9 +99,23 @@ public enum TextShape {
         while let match = matches(correction, in: text).last(where: { match in
             let old = capture(1, from: match, in: text)
             let new = capture(2, from: match, in: text)
-            guard let start = Range(match.range, in: text)?.lowerBound,
-                  matches(compoundNumberPrefix, in: String(text[..<start])).isEmpty else { return false }
-            return matches(weekdayValue, in: old).isEmpty == matches(weekdayValue, in: new).isEmpty
+            guard let range = Range(match.range, in: text),
+                  old.caseInsensitiveCompare(new) != .orderedSame else { return false }
+            let prefix = String(text[..<range.lowerBound])
+            let suffix = String(text[range.upperBound...])
+            let clause = prefix.lastIndex(where: { ".!?;,\n".contains($0) }).map {
+                String(prefix[prefix.index(after: $0)...])
+            } ?? prefix
+            let newHasMeridiem = !matches(meridiemEnd, in: new).isEmpty
+            // Require a complete replacement value. Text continuing directly
+            // after it could be the start of another clause.
+            guard matches(compoundNumberPrefix, in: prefix).isEmpty,
+                  matches(weekdayValue, in: old).isEmpty == matches(weekdayValue, in: new).isEmpty,
+                  Meaning.negationCount(clause) == 0,
+                  matches(ambiguousCorrectionPrefix, in: prefix).isEmpty,
+                  newHasMeridiem || matches(meridiemEnd, in: old).isEmpty else { return false }
+            return !matches(correctionEnd, in: suffix).isEmpty ||
+                (newHasMeridiem && new.last == "." && !matches(afterClockSentence, in: suffix).isEmpty)
         }), let range = Range(match.range, in: text) {
             text.replaceSubrange(range, with: capture(2, from: match, in: text))
         }
@@ -124,11 +153,10 @@ public enum TextShape {
     private static func explicitList(in text: String) -> String? {
         guard printedMarkers(in: text).isEmpty else { return nil }
         let markers = matches(explicitMarker, in: text).filter {
-            // Ordinals must start a clause. Mid-sentence uses often describe time or rank.
-            let noun = capture(4, from: $0, in: text)
+            // A comma can introduce an after-item marker. Mid-clause numbers
+            // can instead be attributes, such as "room number two".
             let named = capture(0, from: $0, in: text).lowercased()
-            guard noun.isEmpty || noun.lowercased() == "one" || !isProtectedWord(noun) else { return false }
-            return !capture(1, from: $0, in: text).isEmpty || named.hasPrefix("to the ") || isClauseStart($0, in: text)
+            return named.hasPrefix("to the ") || isClauseStart($0, in: text)
         }
         let numbers = markers.map { match -> Int? in
             let cardinal = capture(1, from: match, in: text)
@@ -218,6 +246,11 @@ public enum TextShape {
         for match in matches(declaration, in: text) {
             guard let expected = count(capture(1, from: match, in: text)), expected >= 2,
                   let range = Range(match.range, in: text) else { continue }
+            // Points may be a score. Require an announcement when they are
+            // embedded in a clause.
+            if capture(2, from: match, in: text).lowercased() == "points",
+               !isClauseStart(match, in: text),
+               matches(pointsLead, in: String(text[..<range.lowerBound])).isEmpty { continue }
             let prefix = trimmed(String(text[..<range.upperBound]))
             let body = trimmed(String(text[range.upperBound...]))
             let sentences = split(after: sentenceBreak, in: body)
