@@ -266,3 +266,26 @@ extension BugHuntTests {
         XCTAssertTrue(export.contains("removeItem"))
     }
 }
+
+extension BugHuntTests {
+    func testWriterTimeoutKeepsSlotUntilWorkerExits() {
+        let entered = DispatchSemaphore(value: 0), unblock = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0)
+        defer { unblock.signal() }
+        let first = LocalNotes.run(.gemma, limit: 0.1) {
+            entered.signal()
+            _ = unblock.wait(timeout: .now() + 3)
+            finished.signal()
+            throw CancellationError()
+        }
+        XCTAssertFalse(first.ok)
+        XCTAssertEqual(entered.wait(timeout: .now() + 1), .success)
+        let next = LocalNotes.run(.gemma, limit: 1) {
+            XCTFail("A retry started while the timed-out worker still owned the model")
+            throw CancellationError()
+        }
+        XCTAssertTrue(next.text.contains("already"))
+        unblock.signal()
+        XCTAssertEqual(finished.wait(timeout: .now() + 1), .success)
+    }
+}
