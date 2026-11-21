@@ -476,3 +476,10 @@
 - A failed read of a window's front tab counts as 0, as the AppleScript did. The window's tabs are still asked.
 - Process arguments are parsed from the bytes the second sysctl call reports, in VoiceCore, and a short buffer gives nil. Arguments that cannot be read count as automated, so a Chrome that can be read ranks ahead.
 - Left as built: a known-tab answer that is not a number stays an error (the old runner read it as "clear", which lets go of a tab that confirmed nothing). The last Chrome is remembered only after a confirmed pause, because a hold exists only after one.
+
+## 2026-11-20 [claude] A release goes back to the Chrome its pause was sent to
+
+- The line above was wrong about holds. A tab that was sent a pause and never answered is still released once, when the talking ends, on quit, or when someone else presses play. No Chrome had been remembered for it, so with two copies running that release could go to the other one and leave the video paused.
+- Each pause ask now writes down the process it is sent to (process id and start time) before sending. A release looks up its own ask first, then the asks it inherited, and goes to that Chrome if it is still running. A process id that was reused has a different start time and does not match. With none of them running, the old order decides.
+- The last confirmed Chrome is still set only by a confirmed pause, so a test copy that timed out never outranks the real one on the next pause.
+- Not changed: a known-tab call still stops at the first window it cannot read, as the old runner did. A second press while one Chrome holds a pause and another makes sound still asks the one making sound.

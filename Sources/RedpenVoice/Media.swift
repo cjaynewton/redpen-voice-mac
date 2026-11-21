@@ -115,6 +115,9 @@ enum Media {
                 let expires = epochEntered + (deadline.uptime - entered) * 1000
                 // Chosen only once something will be sent, so a refused dispatch scans no processes.
                 let target = selection.target
+                // Written down whatever comes back: a pause that times out can still land, and its release
+                // must reach this same Chrome.
+                if let target { ChromeProcesses.sent(token: token, to: target) }
                 let r = runAction(target, limit: min(limit, remaining), until: deadline) { session, ask in
                     func permitted() -> Bool {
                         ask.remaining > 0 && (try? Data(contentsOf: permit)) == Data("1".utf8)
@@ -210,7 +213,7 @@ enum Media {
             done(.init(requested: [], resumed: [], cleared: [], cancelled: false)); return nil
         }
         let js = BrowserMedia.resumeScript(token: token, play: play, inheriting: inheriting, sealUnseen: true)
-        let selection = ChromeProcesses.Selection(resuming: true) { playingApps().map(\.pid) }
+        let selection = ChromeProcesses.Selection(resuming: true, tokens: [token] + inheriting.reversed()) { playingApps().map(\.pid) }
         let end = ProcessInfo.processInfo.systemUptime + BrowserResumeOperation.totalBudget
         let deadline = Deadline(end)
         func release(_ tab: Int, limit: TimeInterval) -> ActionOutput {

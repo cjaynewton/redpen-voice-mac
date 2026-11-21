@@ -7,7 +7,14 @@ enum ChromeProcesses {
     private static let lock = NSLock()
     private static var last: ChromeTarget?
 
+    private static var sends = ChromeSends()
+
     static func confirmed(_ target: ChromeTarget) { lock.withLock { last = target } }
+
+    /// The Chrome a pause ask goes to, written down before anything is sent and whatever it then answers.
+    static func sent(token: String, to target: ChromeTarget) { lock.withLock { sends.note(token: token, target.identity) } }
+
+    static func sentTo(_ tokens: [String]) -> [ChromeTarget.Identity] { lock.withLock { sends.identities(for: tokens) } }
 
     private static func info(_ pid: pid_t) -> proc_bsdinfo? {
         var value = proc_bsdinfo()
@@ -22,7 +29,7 @@ enum ChromeProcesses {
         guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 0 else { return nil }
         var bytes = [UInt8](repeating: 0, count: size)
         // The second call rewrites `size`. An exiting process can answer with fewer bytes than the first call.
-        guard sysctl(&mib, 3, &bytes, &size, nil, 0) == 0, size <= bytes.count else { return nil }
+        guard sysctl(&mib, 3, &bytes, &size, nil, 0) == 0, size > 0, size <= bytes.count else { return nil }
         return ChromeTarget.arguments(procargs: Array(bytes.prefix(size)))
     }
 
@@ -53,17 +60,22 @@ enum ChromeProcesses {
     /// Accessed only on that operation's serial queue (or synchronously for quit).
     final class Selection {
         private let resuming: Bool
+        private let tokens: [String]
         private let playerPIDs: () -> [pid_t]
-        init(resuming: Bool, playerPIDs: @escaping () -> [pid_t]) {
+        /// `tokens` are the pause asks a release undoes, its own first. A pause passes none.
+        init(resuming: Bool, tokens: [String] = [], playerPIDs: @escaping () -> [pid_t]) {
             self.resuming = resuming
+            self.tokens = tokens
             self.playerPIDs = playerPIDs
         }
         lazy var target: ChromeTarget? = {
             let candidates = ChromeProcesses.candidates(playerPIDs: playerPIDs())
-            let choice = ChromeTarget.choose(candidates, resuming: resuming)
+            let sentTo = resuming ? ChromeProcesses.sentTo(tokens) : []
+            let choice = ChromeTarget.choose(candidates, resuming: resuming, sentTo: sentTo)
             if candidates.count > 1, let choice {
                 let reason: String
-                if resuming && choice.wasLast { reason = "last" }
+                if sentTo.contains(choice.identity) { reason = "sent" }
+                else if resuming && choice.wasLast { reason = "last" }
                 else if choice.ownsSound { reason = "sound" }
                 else if choice.wasLast { reason = "last" }
                 else if !choice.automated { reason = "nonautomated" }

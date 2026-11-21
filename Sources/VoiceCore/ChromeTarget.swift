@@ -14,6 +14,15 @@ public struct ChromeTarget: Equatable {
         self.started = started
     }
 
+    /// One Chrome process. The start time keeps a process id that was reused from matching.
+    public struct Identity: Equatable, Sendable {
+        public let pid: pid_t
+        public let started: UInt64
+        public init(pid: pid_t, started: UInt64) { self.pid = pid; self.started = started }
+    }
+
+    public var identity: Identity { Identity(pid: pid, started: started) }
+
     /// Launch arguments that could not be read count as automated, so a Chrome that can be read ranks ahead.
     public static func isAutomated(arguments: [String]?) -> Bool {
         guard let arguments else { return true }
@@ -39,8 +48,14 @@ public struct ChromeTarget: Equatable {
         return result
     }
 
-    public static func choose(_ candidates: [ChromeTarget], resuming: Bool) -> ChromeTarget? {
-        candidates.min { a, b in
+    /// `sentTo` is where the pause being undone was sent, its own ask first. A release goes back to that Chrome
+    /// while it is still running, confirmed or not: a pause that timed out can still land in its page, and only
+    /// that Chrome can undo it. With none of them running, the usual order decides.
+    public static func choose(_ candidates: [ChromeTarget], resuming: Bool, sentTo: [Identity] = []) -> ChromeTarget? {
+        for identity in sentTo {
+            if let match = candidates.first(where: { $0.identity == identity }) { return match }
+        }
+        return candidates.min { a, b in
             if resuming, a.wasLast != b.wasLast { return a.wasLast }
             if a.ownsSound != b.ownsSound { return a.ownsSound }
             if a.wasLast != b.wasLast { return a.wasLast }
@@ -49,5 +64,25 @@ public struct ChromeTarget: Equatable {
             if a.started != b.started { return a.started < b.started }
             return a.pid < b.pid
         }
+    }
+}
+
+/// Which Chrome each pause ask was sent to, newest last. Bounded, so it never grows with use.
+public struct ChromeSends {
+    private var entries: [(token: String, identity: ChromeTarget.Identity)] = []
+    private let limit: Int
+
+    public init(limit: Int = 32) { self.limit = max(1, limit) }
+
+    public mutating func note(token: String, _ identity: ChromeTarget.Identity) {
+        guard !token.isEmpty else { return }
+        entries.removeAll { $0.token == token }
+        entries.append((token, identity))
+        if entries.count > limit { entries.removeFirst(entries.count - limit) }
+    }
+
+    /// In the order asked for, so a release's own ask comes before the ones it inherited.
+    public func identities(for tokens: [String]) -> [ChromeTarget.Identity] {
+        tokens.compactMap { token in entries.first { $0.token == token }?.identity }
     }
 }

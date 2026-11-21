@@ -159,6 +159,30 @@ func chromeRunnerChecks(_ check: (String, Bool, String) -> Void) {
     let older = ChromeTarget(pid: 12, ownsSound: false, wasLast: false, automated: false, regular: false, started: 0)
     let regular = ChromeTarget(pid: 13, ownsSound: false, wasLast: false, automated: false, regular: true, started: 3)
     c("regularFirstThenOldest", pick([older, regular, real]) == 10 && pick([older, regular]) == 13)
+    // Second review, Nov 20 2026: a release goes back to the Chrome its pause was sent to, confirmed or not.
+    func undo(_ choices: [ChromeTarget], _ sentTo: [ChromeTarget.Identity]) -> pid_t? {
+        ChromeTarget.choose(choices, resuming: true, sentTo: sentTo)?.pid
+    }
+    // The pause went to the real Chrome and timed out. A test copy makes sound when the look comes.
+    c("unconfirmedReleaseSkipsSoundingCopy", undo([real, automated(sound: true)], [real.identity]) == 10
+        && pick([real, automated(sound: true)], resume: true) == 11)
+    // The last confirmed pause was in one Chrome, the timed-out one went to another.
+    let lastOne = ChromeTarget(pid: 20, ownsSound: false, wasLast: true, automated: false, regular: true, started: 5)
+    c("unconfirmedReleaseSkipsLastChrome", undo([lastOne, real], [real.identity]) == 10
+        && pick([lastOne, real], resume: true) == 20)
+    c("releaseOwnAskBeforeInherited", undo([lastOne, real], [real.identity, lastOne.identity]) == 10
+        && undo([lastOne, real], [lastOne.identity, real.identity]) == 20)
+    // A process id used again by a later Chrome is not the Chrome the pause went to.
+    let reused = ChromeTarget.Identity(pid: 10, started: 99)
+    c("reusedPidIsNotTheTarget", undo([lastOne, real], [reused]) == 20 && undo([lastOne, real], [reused, real.identity]) == 10)
+    c("goneTargetFallsBack", undo([lastOne], [real.identity]) == 20 && undo([], [real.identity]) == nil)
+    var sends = ChromeSends(limit: 2)
+    sends.note(token: "a", real.identity); sends.note(token: "b", lastOne.identity)
+    c("sendsInAskedOrder", sends.identities(for: ["b", "missing", "a"]) == [lastOne.identity, real.identity])
+    sends.note(token: "a", reused)
+    c("sendsKeepNewest", sends.identities(for: ["a"]) == [reused])
+    sends.note(token: "c", real.identity); sends.note(token: "", lastOne.identity)
+    c("sendsAreBounded", sends.identities(for: ["b", "a", "c", ""]) == [reused, real.identity])
     // Review, Nov 20 2026: a process-arguments buffer of any length must parse or give nil, never trap.
     func procargs(_ argc: Int32, _ parts: [String], padding: Int = 3) -> [UInt8] {
         var bytes = withUnsafeBytes(of: argc) { Array($0) }
