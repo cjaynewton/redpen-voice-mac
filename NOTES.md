@@ -469,3 +469,10 @@
 
 - Chrome accepted both window and tab IDs as text in raw Apple event object specifiers. With two hidden copies of Chrome for Testing, CoreAudio's sounding PID mapped to the older main process. The pause and resume workers both reached its looping audio. The newer process returned code 12.
 - The discovery journal stops accepting answers at the monotonic deadline, including the interval before the waiting thread wakes. A late answer leaves the original tab ID available for reconciliation.
+
+## 2026-11-20 [claude] Chrome guard review fixes
+
+- An Apple event needs one whole tick (1/60 s) of time. With less than that left the ask cannot send, so discovery now stops as a timed-out run. It checks before writing a tab to the journal, and a send that could not leave ends the run instead of marking the remaining tabs slow.
+- A failed read of a window's front tab counts as 0, as the AppleScript did. The window's tabs are still asked.
+- Process arguments are parsed from the bytes the second sysctl call reports, in VoiceCore, and a short buffer gives nil. Arguments that cannot be read count as automated, so a Chrome that can be read ranks ahead.
+- Left as built: a known-tab answer that is not a number stays an error (the old runner read it as "clear", which lets go of a tab that confirmed nothing). The last Chrome is remembered only after a confirmed pause, because a hold exists only after one.

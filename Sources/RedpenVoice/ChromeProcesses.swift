@@ -15,24 +15,15 @@ enum ChromeProcesses {
         return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &value, size) == size ? value : nil
     }
 
-    private static func arguments(_ pid: pid_t) -> [String] {
+    /// Nil when the arguments cannot be read, for example while the process is exiting.
+    private static func arguments(_ pid: pid_t) -> [String]? {
         var mib = [CTL_KERN, KERN_PROCARGS2, pid]
         var size = 0
-        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return [] }
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 0 else { return nil }
         var bytes = [UInt8](repeating: 0, count: size)
-        guard sysctl(&mib, 3, &bytes, &size, nil, 0) == 0 else { return [] }
-        // argc, executable path, NUL padding, then exactly argc NUL-terminated arguments.
-        let count = bytes.withUnsafeBytes { Int($0.loadUnaligned(as: Int32.self)) }
-        let data = bytes[MemoryLayout<Int32>.size..<size]
-        guard count > 0, let end = data.firstIndex(of: 0),
-              var start = data[end...].firstIndex(where: { $0 != 0 }) else { return [] }
-        var result = [String]()
-        for _ in 0..<count {
-            guard let end = data[start...].firstIndex(of: 0) else { break }
-            result.append(String(decoding: data[start..<end], as: UTF8.self))
-            start = end + 1
-        }
-        return result
+        // The second call rewrites `size`. An exiting process can answer with fewer bytes than the first call.
+        guard sysctl(&mib, 3, &bytes, &size, nil, 0) == 0, size <= bytes.count else { return nil }
+        return ChromeTarget.arguments(procargs: Array(bytes.prefix(size)))
     }
 
     static func candidates(playerPIDs: [pid_t], suffix: String = executableSuffix) -> [ChromeTarget] {

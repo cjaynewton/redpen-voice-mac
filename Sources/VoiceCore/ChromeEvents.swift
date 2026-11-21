@@ -43,7 +43,7 @@ public struct ChromeEvents: ChromeSession {
 
         // Apple event timeouts use ticks. Rounding down also avoids sending with a zero-tick timeout.
         let ticks = floor(min(1, ask.remaining) * 60)
-        guard ticks >= 1 else { throw ChromeError(-1712) }
+        guard ticks >= 1 else { throw ChromeError.outOfTime }
         let reply: Descriptor
         do { reply = try event.sendEvent(options: [.waitForReply, .neverInteract], timeout: ticks / 60) }
         catch { throw ChromeError((error as NSError).code, message: error.localizedDescription) }

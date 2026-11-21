@@ -7,6 +7,7 @@ private final class FixtureChrome: ChromeSession {
     var active = [1]
     var windowsRead = 0
     var windowErrors: [Int: ChromeError] = [:]
+    var activeErrors: [Int: ChromeError] = [:]
     var attempts: [Int] = []
     var answer: (Int) throws -> String? = { _ in "1" }
 
@@ -18,7 +19,10 @@ private final class FixtureChrome: ChromeSession {
     func tabURLs(in window: Int) -> [String] {
         urls.isEmpty ? tabs[window].map { _ in "" } : urls[window]
     }
-    func activeTabIndex(in window: Int) -> Int { active[window] }
+    func activeTabIndex(in window: Int) throws -> Int {
+        if let error = activeErrors[window] { throw error }
+        return active[window]
+    }
     func execute(window: Int, tab: Int, js: String) throws -> String? {
         attempts.append(tab)
         return try answer(tab)
@@ -29,11 +33,12 @@ func chromeRunnerChecks(_ check: (String, Bool, String) -> Void) {
     func c(_ name: String, _ passed: Bool) { check("browser.chromeGuard." + name, passed, "") }
     let session = FixtureChrome()
     var lines = [String]()
-    func discover(_ excluded: Set<Int> = [], permitted: () -> Bool = { true }) -> ChromeRunner.Reply {
+    func discover(_ excluded: Set<Int> = [], permitted: () -> Bool = { true },
+                  hasTime: () -> Bool = { true }) -> ChromeRunner.Reply {
         lines = []
         session.attempts = []
         return ChromeRunner.discover(js: "0", excluded: excluded, sites: ["media."], session: session,
-                                     permitted: permitted, journal: { lines.append($0) })
+                                     permitted: permitted, hasTime: hasTime, journal: { lines.append($0) })
     }
     session.answer = { id in
         if id == 414388973 { throw ChromeError(-10000, message: "Apple Events turned off") }
@@ -73,6 +78,51 @@ func chromeRunnerChecks(_ check: (String, Bool, String) -> Void) {
     r = discover()
     c("windowDenialStops", lines == ["?window:-1743"] && r.status == 1 && r.error == "not authorized (-1743)")
     session.windowErrors = [:]
+    // Review, Nov 20 2026: a failed read of the front tab is 0, as in the AppleScript. The window is still asked.
+    session.activeErrors = [0: ChromeError(-1728)]
+    r = discover()
+    c("activeIndexFailureKeepsWindow", session.attempts == [5,2,4,1,3,6] && !lines.contains { $0.hasPrefix("?window") }
+        && r.output == [5,2,4,1,3,6].map { "\($0):1" }.joined(separator: ","))
+    session.activeErrors = [0: .outOfTime]
+    r = discover()
+    c("activeIndexUnsentCuts", r.cut && lines.isEmpty && session.attempts.isEmpty)
+    session.activeErrors = [:]
+    // Review, Nov 20 2026: with less than one tick left nothing can be sent. The run stops as timed out. It
+    // must not write the remaining tabs down as tried and slow, or release would chase tabs never asked.
+    r = discover(hasTime: { session.attempts.count < 2 })
+    c("noTimeStopsBeforeJournal", r.cut && r.status == 1 && session.attempts == [3,5] && lines == ["3", "=3:1", "5", "=5:1"])
+    session.answer = { id in
+        if id == 5 { throw ChromeError.outOfTime }
+        return "1"
+    }
+    r = discover()
+    c("unsentStopsTheRun", r.cut && session.attempts == [3,5] && lines == ["3", "=3:1", "5"])
+    session.windowErrors = [1: .outOfTime]
+    r = discover()
+    c("unsentWindowCuts", r.cut && lines.isEmpty && session.attempts.isEmpty)
+    session.windowErrors = [:]
+    c("unsentPageCuts", ChromeRunner.page(tab: 5, js: "0", session: session).cut && !ChromeRunner.page(tab: 4, js: "0", session: session).cut)
+    // A cut run is a timed-out run even when it returns before the deadline, and keeps what was confirmed.
+    let roomy = ChromeAsk { ProcessInfo.processInfo.systemUptime + 3 }
+    let unsentRun = roomy.run {
+        ChromeRunner.discover(js: "0", excluded: [], sites: ["media."], session: session, permitted: { true }, journal: roomy.record)
+    }
+    c("cutRunIsTimedOut", unsentRun.timedOut && unsentRun.status == 1 && unsentRun.journal == ["3", "=3:1", "5"])
+    let cutReport = BrowserActionReport(action: .discover(excluding: []), status: unsentRun.status, output: unsentRun.output,
+                                        error: unsentRun.error, timedOut: unsentRun.timedOut, journal: unsentRun.journal)
+    if case .discovered(let counts, let touched, _, _, let unanswered, _, _) = cutReport.reply {
+        c("cutRunKeepsConfirmed", counts == [3: 1] && touched == [3, 5] && unanswered == [5])
+    } else { c("cutRunKeepsConfirmed", false) }
+    // Always 10 ms from the end: time is left, but less than one tick, so no event may be sent or journalled.
+    let sliver = ChromeAsk { ProcessInfo.processInfo.systemUptime + 0.01 }
+    c("sliverCannotSend", sliver.remaining > 0 && !sliver.canSend)
+    do {
+        _ = try ChromeEvents(pid: getpid(), ask: sliver).windows()
+        c("sliverEventUnsent", false)
+    } catch { c("sliverEventUnsent", (error as? ChromeError)?.unsent == true) }
+    session.answer = { _ in "1" }
+    r = discover(permitted: { sliver.remaining > 0 }, hasTime: { sliver.canSend })
+    c("sliverJournalsNothing", r.cut && lines.isEmpty && session.attempts.isEmpty)
     session.answer = { _ in throw ChromeError(-1743) }
     r = discover()
     c("tabDenialStops", lines == ["3", "?3:-1743"] && r.status == 1 && r.error == "not authorized (-1743)")
@@ -109,6 +159,25 @@ func chromeRunnerChecks(_ check: (String, Bool, String) -> Void) {
     let older = ChromeTarget(pid: 12, ownsSound: false, wasLast: false, automated: false, regular: false, started: 0)
     let regular = ChromeTarget(pid: 13, ownsSound: false, wasLast: false, automated: false, regular: true, started: 3)
     c("regularFirstThenOldest", pick([older, regular, real]) == 10 && pick([older, regular]) == 13)
+    // Review, Nov 20 2026: a process-arguments buffer of any length must parse or give nil, never trap.
+    func procargs(_ argc: Int32, _ parts: [String], padding: Int = 3) -> [UInt8] {
+        var bytes = withUnsafeBytes(of: argc) { Array($0) }
+        for (i, part) in parts.enumerated() {
+            bytes += Array(part.utf8) + [UInt8](repeating: 0, count: i == 0 ? padding : 1)
+        }
+        return bytes
+    }
+    let full = procargs(2, ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "Google Chrome", "--headless=old", "HOME=/private"])
+    c("procargsRead", ChromeTarget.arguments(procargs: full) == ["Google Chrome", "--headless=old"])
+    c("procargsEveryLength", (0...full.count).allSatisfy { n in
+        let parsed = ChromeTarget.arguments(procargs: Array(full.prefix(n)))
+        return n <= 4 ? parsed == nil : (parsed?.count ?? 0) <= 2
+    })
+    c("procargsBadCount", ChromeTarget.arguments(procargs: procargs(-1, ["/x", "a"])) == nil
+        && ChromeTarget.arguments(procargs: procargs(Int32.max, ["/x", "a", "b"])) == ["a", "b"])
+    c("unreadableCountsAsAutomated", ChromeTarget.isAutomated(arguments: nil) && !ChromeTarget.isAutomated(arguments: []))
+    let unread = ChromeTarget(pid: 14, ownsSound: false, wasLast: false, automated: ChromeTarget.isAutomated(arguments: nil), regular: false, started: 0)
+    c("readableOutranksUnreadable", pick([unread, real]) == 10)
     c("launchFlags", ["--headless=old","--remote-debugging-pipe","--remote-debugging-port=0","--enable-automation","--user-data-dir=/scratch"].allSatisfy { ChromeTarget.isAutomated(arguments: [$0]) }
         && !ChromeTarget.isAutomated(arguments: ["--headless-other", "text--enable-automation"]))
 
@@ -144,5 +213,5 @@ func chromeRunnerChecks(_ check: (String, Bool, String) -> Void) {
     do {
         _ = try ChromeEvents(pid: getpid(), ask: ask).windows()
         c("abandonedEvents", false)
-    } catch { c("abandonedEvents", (error as? ChromeError)?.code == -1712) }
+    } catch { c("abandonedEvents", (error as? ChromeError)?.code == -1712 && (error as? ChromeError)?.unsent == true) }
 }

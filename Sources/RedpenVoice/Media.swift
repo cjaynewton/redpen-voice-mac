@@ -100,7 +100,6 @@ enum Media {
         let operation = BrowserPauseOperation(token: token, owner: owner, preferredTab: recentTab, candidates: candidates, inheritedTokens: inheritedTokens, inheritedTabs: inheritedTabs, entered: entered, budget: budget, now: { ProcessInfo.processInfo.systemUptime }) { action, limit, reply in
             chrome.async {
                 // Queue time is inside the transaction budget. Recheck on the owning queue immediately before launch.
-                let target = selection.target
                 let allowed = DispatchQueue.main.sync { stillPaused() && needsPause() }
                 // Not sent, so not an answer: `.empty` here once read as "the tab answered clear" and let go of a
                 // held tab that was never asked.
@@ -114,6 +113,8 @@ enum Media {
                     DispatchQueue.main.async { reply(.timeout) }; return
                 }
                 let expires = epochEntered + (deadline.uptime - entered) * 1000
+                // Chosen only once something will be sent, so a refused dispatch scans no processes.
+                let target = selection.target
                 let r = runAction(target, limit: min(limit, remaining), until: deadline) { session, ask in
                     func permitted() -> Bool {
                         ask.remaining > 0 && (try? Data(contentsOf: permit)) == Data("1".utf8)
@@ -123,7 +124,8 @@ enum Media {
                         let js = BrowserMedia.directPauseScript(token: token, document: BrowserMedia.token(), expires: expires,
                                                                started: epochStart, inheriting: inheritedTokens)
                         return ChromeRunner.discover(js: js, excluded: Set(excluded), session: session,
-                                                     permitted: permitted, journal: ask.record)
+                                                     permitted: permitted, hasTime: { ask.canSend },
+                                                     journal: ask.record)
                     case .pause(let id, let document, let retry):
                         let js = retry ? BrowserMedia.pauseScript(token: token, document: document, expires: expires, inheriting: inheritedTokens)
                             : BrowserMedia.directPauseScript(token: token, document: document, expires: expires, started: epochStart, inheriting: inheritedTokens)

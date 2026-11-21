@@ -215,6 +215,7 @@ public enum BrowserMedia {
     end pauseTab
     """
 
+    /// Reference only since the Swift port (ChromeRunner.page). The app no longer runs this AppleScript.
     /// One bounded phase per process. Site URLs order background candidates inside AppleScript only.
     /// Only opaque IDs, a generated document identity or a count leave the runner. No page text or titles.
     public static let actionRunner = """
