@@ -1303,7 +1303,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.mediaPauseMonitor.stop()
                 let owner = self.mediaPause.generation
                 self.browserInheritedTokens = takeover.tokens
-                self.browserPause = Media.pauseBrowser(owner: owner, requestedAt: capture.beganUptime, candidates: candidates,
+                self.browserPause = Media.pauseBrowser(owner: owner, players: players, requestedAt: capture.beganUptime, candidates: candidates,
                     inheritedTokens: takeover.tokens, inheritedTabs: heldTabs,
                     stillPaused: { [weak self] in self?.mediaPause.owns(owner) == true },
                     needsPause: { [weak self, weak s] in self?.session === s && s != nil }) { [weak self, weak s] how, outcome in
@@ -1498,7 +1498,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.mediaPauseMonitor.stop(); self.browserInheritedTokens = []
             self.pausedHow = .chrome(token: "", hold: .none)
             let budget = MediaPauseBudget.after(heardSound: heard ? MediaGate.isPlaying(peak: peak) : nil)
-            self.browserPause = Media.pauseBrowser(owner: owner, requestedAt: capture.beganUptime, budget: budget,
+            self.browserPause = Media.pauseBrowser(owner: owner, players: players, requestedAt: capture.beganUptime, budget: budget,
                 stillPaused: { [weak self] in self?.mediaPause.owns(owner) == true },
                 needsPause: { [weak self, weak s] in self?.session === s && s != nil }) { how, result in
                 guard self.mediaPause.owns(owner), self.session === s else { played.stop(); s.mediaSettled(); return }

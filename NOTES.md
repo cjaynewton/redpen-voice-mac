@@ -464,3 +464,8 @@
 - Rewrite tries the guarded Apple tidy and shaping rules first. If the response is rejected, start over from the original dictation, apply Fillers.strip and TextShape, and check against the original again. If that fails, the caller keeps the exact raw text. Either accepted prose path may ask the on-device model once for sentence indices. Only verified whitespace changes are used.
 - Short multiline endings take the same single-paste route as longer ones. The synthetic editor checks that no typed key or Accessibility insert is attempted for the line breaks. A separate test pastes literal paragraphs into an offscreen native text view using a private pasteboard.
 - The private acceptance text stays outside Git. The runner prints sample IDs, the path taken and check results. Its optional local report is the place to see the actual text produced by the rules fallback.
+
+## 2026-11-20 [codex] Chrome pause by process ID
+
+- Chrome accepted both window and tab IDs as text in raw Apple event object specifiers. With two hidden copies of Chrome for Testing, CoreAudio's sounding PID mapped to the older main process. The pause and resume workers both reached its looping audio. The newer process returned code 12.
+- The discovery journal stops accepting answers at the monotonic deadline, including the interval before the waiting thread wakes. A late answer leaves the original tab ID available for reconciliation.

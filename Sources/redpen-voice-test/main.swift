@@ -10,6 +10,7 @@ func check(_ name: String, _ ok: Bool, _ detail: String = "") {
 }
 
 // Focused inert checks. Exits before the wider suite, with no microphone, input events or live Chrome calls.
+chromeRunnerChecks(check)
 if CommandLine.arguments.contains("--media-delivery") {
     browserPauseChecks(check)
     deliveryDiagnosticsChecks(check)

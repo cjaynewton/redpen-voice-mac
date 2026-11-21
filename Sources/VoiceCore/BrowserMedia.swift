@@ -76,6 +76,7 @@ public enum BrowserMedia {
             + "if(\(play ? "true" : "false")&&held&&!rest.length&&!audible&&m.paused){var p=m.play();if(p&&p.catch)p.catch(function(){});n++}});return n})()"
     }
 
+    /// Reference for the Swift port and its parity checks. The app no longer runs this AppleScript.
     /// One bounded discovery process checks every reachable tab, including after a successful pause.
     /// Journal each attempt before sending, and each answer immediately, so a killed runner cannot lose
     /// earlier confirmed pauses. Lines contain numeric IDs/counts/errors, never URLs or page content.
