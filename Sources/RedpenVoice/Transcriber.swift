@@ -46,11 +46,13 @@ final class Transcriber {
     /// Whisper's own "previous text" so it spells them the same way. Never typed out.
     /// Ending outcome numbers: 0 no stage, 2 stale stage, 4 staged PCM checked and awaited at stop.
     static func whisperText(_ whisper: WhisperKit, _ audio: [Float], prompt: String? = nil,
-                            endingOutcome: Int? = nil) async throws -> String {
+                            endingOutcome: Int? = nil, recheckingFiller: Bool = false) async throws -> String {
         guard !audio.isEmpty else { return "" }
         let seconds = Double(audio.count) / 16000
         let peak = audio.map { abs($0) }.max() ?? 0
         var options = whisperOptions(seconds: seconds)
+        // WhisperKit's default stops one second before the end. On a short recheck it would never decode.
+        if recheckingFiller { options.windowClipTime = 0 }
         if let prompt, !prompt.isEmpty, let tokens = whisper.tokenizer?.encode(text: " " + prompt.trimmingCharacters(in: .whitespaces)) {
             options.promptTokens = tokens
         }
@@ -1076,13 +1078,25 @@ final class Transcriber {
                 if tail == nil {
                     Log.note("ending tail: reused=0 outcome=\(outcome) mono_ms=\(Log.ms(ProcessInfo.processInfo.systemUptime))")
                     StartTrace.note(.tailReuse, gesture: traceID)
-                    do { tail = try await Transcriber.whisperText(whisper, finalAudio, prompt: Transcriber.prompt(hints, carry ? pieces.last : nil), endingOutcome: outcome) }
+                    do {
+                        let heard = try await Transcriber.whisperText(whisper, finalAudio,
+                            prompt: Transcriber.prompt(hints, carry ? pieces.last : nil),
+                            endingOutcome: outcome, recheckingFiller: fastCandidate != nil)
+                        tail = heard
+                        if let fastCandidate {
+                            tailCheck.recordRecheck(heard.isEmpty ? .dropped : .confirmed)
+                            if !heard.isEmpty {
+                                tail = fastCandidate
+                                finishEngine = 1
+                            }
+                        }
+                    }
                     catch {
                         if let fastCandidate {
                             guard !(error is CancellationError), !Task.isCancelled,
                                   !lock.withLock({ cancelled }) else { throw CancellationError() }
                             tail = fastCandidate
-                            tailCheck.keep()
+                            tailCheck.recordRecheck(.error)
                             finishEngine = 1
                         } else {
                             Log.note("engine: the ending failed, \(pieces.count) pieces kept")

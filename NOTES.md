@@ -498,3 +498,8 @@
 ## 2026-11-26 [codex] D-2285 digital silence only
 
 - CPU Parakeet decoded the reviewer's padded "Yeah" and "Tuesday" at peak 0.0029, below the previous skip rule. A checked tail now skips only below peak 0.0001. Frame RMS stays in the decision log. The regressions use the same PCM, including the 0.780 s pad, through the Session with stub engines.
+
+## 2026-11-26 [codex] D-2285 short filler verification
+
+- WhisperKit defaults to a one-second end clip. Filler verification alone sets that clip to zero and sends the original PCM. A non-empty cleaned hearing confirms Parakeet's exact word. The log records the outcome, input duration, and zero padding.
+- Gain to peak 0.3 with a 1,500x cap rescued the 0.0002 spoken fixtures but turned speech-free noise into a non-empty cleaned hearing. The release path keeps the original levels, so exceptionally quiet real fillers can still be dropped by an empty verification.

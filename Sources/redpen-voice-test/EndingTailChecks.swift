@@ -39,5 +39,5 @@ func endingTailChecks(_ report: (String, Bool, String) -> Void) {
     var over = EndingTail(boundary + [0.3], from: head.count)
     check("endingTail.fillerAtLimit", !at.keepFast("Yeah."))
     check("endingTail.fillerOverLimit", over.keepFast("Yeah."))
-    check("endingTail.numericLog", silence.logLine == "ending tail check: speech=0 tail_s=0.534 peak=0.000000 rms=0.000000 fast_words=0 filler=0 action=skip")
+    check("endingTail.numericLog", silence.logLine == "ending tail check: speech=0 tail_s=0.534 peak=0.000000 rms=0.000000 fast_words=0 filler=0 action=skip recheck=none recheck_s=0.000 pad_s=0.000")
 }

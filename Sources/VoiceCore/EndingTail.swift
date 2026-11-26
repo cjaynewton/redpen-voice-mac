@@ -6,6 +6,10 @@ public struct EndingTail {
         case skip, whisper, keep
     }
 
+    public enum Recheck: String {
+        case none, confirmed, dropped, error
+    }
+
     private static let fillerLimit = 3 * Chunker.rate / 2
     // Even very quiet words can decode. Only treat effectively digital silence as skippable.
     private static let silencePeak: Float = 0.0001
@@ -19,6 +23,7 @@ public struct EndingTail {
     public private(set) var action: Action
     private var fastWords = 0
     private var filler = false
+    private var recheck: Recheck = .none
 
     public init(_ audio: [Float], from cut: Int) {
         hasCheckedCut = cut > 0
@@ -46,10 +51,16 @@ public struct EndingTail {
 
     public mutating func keep() { action = .keep }
 
+    public mutating func recordRecheck(_ outcome: Recheck) {
+        recheck = outcome
+        if outcome == .confirmed || outcome == .error { keep() }
+    }
+
     public var logLine: String {
         let seconds = String(format: "%.3f", Double(sampleCount) / Double(Chunker.rate))
         let level = String(format: "peak=%.6f rms=%.6f", peak, loudestFrameRMS)
-        return "ending tail check: speech=\(hasSpeech ? 1 : 0) tail_s=\(seconds) \(level) fast_words=\(fastWords) filler=\(filler ? 1 : 0) action=\(action.rawValue)"
+        let recheckSeconds = recheck == .none ? "0.000" : seconds
+        return "ending tail check: speech=\(hasSpeech ? 1 : 0) tail_s=\(seconds) \(level) fast_words=\(fastWords) filler=\(filler ? 1 : 0) action=\(action.rawValue) recheck=\(recheck.rawValue) recheck_s=\(recheckSeconds) pad_s=0.000"
     }
 
     private static func levels(in tail: ArraySlice<Float>) -> (peak: Double, rms: Double, unclear: Bool) {
