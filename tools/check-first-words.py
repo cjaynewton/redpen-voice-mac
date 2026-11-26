@@ -153,7 +153,8 @@ wiring_checks += [
     ("tail staging never starts inference or an asynchronous job", all(term not in block(session, "private func prepareDraftTail(") for term in ["whisperText", "Task.detached", "Task {", "gate.acquire"])),
     ("tail staging never seals cleanup", "cleanupSealed = true" not in block(session, "private func prepareDraftTail(")),
     ("no speculative task can be orphaned at stop", all(term not in session for term in ["draftTailTask", "draftTailID", "draftTailText", "priority: .utility", "preempt:"])),
-    ("final check is awaited directly", "tail = try await Transcriber.whisperText(whisper, finalAudio" in finish_source),
+    ("final check is awaited directly", "let heard = try await Transcriber.whisperText(whisper, finalAudio" in finish_source),
+    ("Whisper disables the one-second clip on a filler recheck only", "if recheckingFiller { options.windowClipTime = 0 }" in transcriber_source),
     ("final gate wait and outcome logged including retry", 'ending check: in line \(inLine)ms outcome=\(endingOutcome)' in transcriber_source and 'ending check retry: in line \(retryInLine)ms outcome=\(endingOutcome)' in transcriber_source),
     ("foreground audio selection seals cleanup", "cleanupSealed = true" in finish_source),
     ("ordinary checks clear staged audio before inference", "lock.withLock { clearDraftTailLocked() }" in block(session, "func stream(_ chunker:")),
@@ -262,7 +263,10 @@ enum FakeASR {
     static let lock = NSLock()
     static var calls = 0
     static var whisperAudio: [[Float]] = []
+    static var lastEndingPrompt: String?
+    static var endingError: Error?
     static var fastAudio: [[Float]] = []
+    static var fastText: String?
     static var fastDelay = 0
     static var fastFails = false
     static var fastEmpty = false
@@ -284,12 +288,15 @@ enum Transcriber {
     static var lastJob = 10.0
     static func prompt(_ hints: String, _ previous: String?) -> String { hints }
     static func whisperText(_ w: WhisperKit, _ a: [Float], prompt: String? = nil,
-                            endingOutcome: Int? = nil) async throws -> String {
+                            endingOutcome: Int? = nil, recheckingFiller: Bool = false) async throws -> String {
         let inLine = try await gate.acquire()
         if let endingOutcome { Log.note("ending check: in line \(inLine)ms outcome=\(endingOutcome)") }
         do {
             try Task.checkCancellation()
-            FakeASR.lock.withLock { FakeASR.calls += 1; FakeASR.whisperAudio.append(a) }
+            FakeASR.lock.withLock {
+                FakeASR.calls += 1; FakeASR.whisperAudio.append(a)
+                if endingOutcome != nil { FakeASR.lastEndingPrompt = prompt }
+            }
             if FakeASR.delay > 0 {
                 if FakeASR.ignoreCancellation {
                     let delay = FakeASR.delay
@@ -299,7 +306,10 @@ enum Transcriber {
                 else { try await Task.sleep(for: .milliseconds(FakeASR.delay)) }
             }
             if !FakeASR.ignoreCancellation { try Task.checkCancellation() }
-            let text = try FakeASR.read(a)
+            if endingOutcome != nil, let error = FakeASR.endingError { throw error }
+            // WhisperKit's ordinary one-second end clip prevents decoding tails this short.
+            let text = try a.count <= Chunker.rate && !recheckingFiller ? ""
+                : Silence.clean(FakeASR.read(a), peak: a.map { abs($0) }.max() ?? 0)
             await gate.release()
             return text
         } catch { await gate.release(); throw error }
@@ -308,7 +318,7 @@ enum Transcriber {
         FakeASR.lock.withLock { FakeASR.fastAudio.append(a) }
         if FakeASR.fastDelay > 0 { try await Task.sleep(for: .milliseconds(FakeASR.fastDelay)) }
         if FakeASR.fastFails { throw NSError(domain: "synthetic-fast", code: 1) }
-        return FakeASR.fastEmpty ? "" : try FakeASR.read(a)
+        return FakeASR.fastEmpty ? "" : try FakeASR.fastText ?? FakeASR.read(a)
     }
     __PRODUCTION_GATE__
     static let gate = Gate()
@@ -493,6 +503,160 @@ final class Calls: @unchecked Sendable {
         let deadline = Date().addingTimeInterval(3)
         while !test(), Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
         return test()
+    }
+    @MainActor static func endingReviewChecks() async throws {
+        // Reviewers' synthesized words, stored as 16 kHz mono signed 16-bit little-endian PCM.
+        let fixtures = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+        func readPCM(_ name: String) throws -> [Float] {
+            let bytes = try Data(contentsOf: fixtures.appendingPathComponent(name))
+            return stride(from: 0, to: bytes.count, by: 2).map { index in
+                let bits = UInt16(bytes[index]) | (UInt16(bytes[index + 1]) << 8)
+                return Float(Int16(bitPattern: bits))
+            }
+        }
+        func scaled(_ pcm: [Float], to peak: Float) -> [Float] {
+            let scale = peak / pcm.map { abs($0) }.max()!
+            return pcm.map { $0 * scale }
+        }
+        let yeah = try readPCM("ending-yeah.s16le")
+        let tuesday = try readPCM("ending-tuesday.s16le")
+        let word = scaled(yeah, to: 0.032)
+        check("review spoken fixture length", word.count == 10_105)
+        let failure = NSError(domain: "synthetic-verifier", code: 1)
+        defer {
+            FakeASR.fastText = nil; FakeASR.endingError = nil
+            FakeASR.delay = 0; FakeASR.ignoreCancellation = false
+        }
+
+        func checkedHead(seconds: Int, enableFast: Bool, pauseSamples: Int = Chunker.rate,
+                         pauseSeconds: Double = 0.5) async throws -> (Transcriber.Session, Int) {
+            let ending = Transcriber.Session(whisper: WhisperKit())
+            if enableFast { ending.fastFinisher = AsrManager() }
+            FakeASR.text = "Checked head."
+            let loud: [Float] = (0..<(seconds * Chunker.rate)).map { Float(sin(Double($0) * 0.05)) * 0.4 }
+            push(loud + [Float](repeating: 0, count: pauseSamples), to: ending)
+            ending.stream(Chunker(maxSeconds: 35, pauseSeconds: pauseSeconds))
+            check("review has a checked \(seconds)s head", try await until { ending.written.count == 1 })
+            let cut = FakeASR.lock.withLock { FakeASR.whisperAudio.last!.count }
+            return (ending, cut)
+        }
+
+        for (seconds, enabled) in [(5, true), (5, false), (30, true)] {
+            let (ending, cut) = try await checkedHead(seconds: seconds, enableFast: enabled)
+            push(word, to: ending)
+            let tail = Array(ending.recorded[cut...])
+            FakeASR.fastText = "Yeah."; FakeASR.text = "Yeah."
+            let beforeFast = FakeASR.lock.withLock { FakeASR.fastAudio.count }
+            let beforeWhisper = FakeASR.count
+            let beforeLog = Log.recorded.count
+            let result = try await ending.finish()
+            let expectedFast = enabled && seconds == 5
+            let exactCalls = FakeASR.lock.withLock {
+                FakeASR.fastAudio.dropFirst(beforeFast).elementsEqual(expectedFast ? [tail] : [])
+                && FakeASR.whisperAudio.dropFirst(beforeWhisper).elementsEqual([tail])
+            }
+            check("review soft word after \(seconds)s fast=\(enabled) reaches engine", exactCalls && result == "Checked head. Yeah." && !ending.endingLost)
+            let logs = Log.recorded.dropFirst(beforeLog).filter { $0.hasPrefix("ending tail check:") }
+            check("review soft word after \(seconds)s logs measured levels", logs.count == 1 && logs[0].contains(" peak=0.032000 rms="))
+            ending.cancel()
+        }
+
+        // Match the exact checked tail that CPU Parakeet decoded in review, including 0.780 s of pad.
+        for (text, pcm, verify, seconds, rms) in [
+            ("Yeah.", yeah, true, "1.412", "0.001140"),
+            ("Tuesday", tuesday, false, "1.546", "0.001312"),
+        ] {
+            let (ending, cut) = try await checkedHead(seconds: 5, enableFast: true)
+            let quietWord = scaled(pcm, to: 0.0029)
+            push(quietWord, to: ending)
+            let exactTail = [Float](repeating: 0, count: 12_480) + quietWord
+            check("review low-level \(text) matches checked PCM", ending.recorded[cut...].elementsEqual(exactTail))
+            FakeASR.fastText = text; FakeASR.text = verify ? text : ""
+            let beforeFast = FakeASR.lock.withLock { FakeASR.fastAudio.count }
+            let beforeWhisper = FakeASR.count
+            let beforeLog = Log.recorded.count
+            let result = try await ending.finish()
+            let exactCalls = FakeASR.lock.withLock {
+                FakeASR.fastAudio.dropFirst(beforeFast).elementsEqual([exactTail])
+                && FakeASR.whisperAudio.dropFirst(beforeWhisper).elementsEqual(verify ? [exactTail] : [])
+            }
+            check("review low-level \(text) reaches engine and lands", exactCalls && result == "Checked head. " + text && !ending.endingLost)
+            let logs = Log.recorded.dropFirst(beforeLog).filter { $0.hasPrefix("ending tail check:") }
+            let recheck = verify ? "confirmed recheck_s=\(seconds)" : "none recheck_s=0.000"
+            check("review low-level \(text) logs levels and action", logs.count == 1
+                  && logs[0].contains("tail_s=\(seconds) peak=0.002900 rms=\(rms) ")
+                  && logs[0].hasSuffix("action=keep recheck=\(recheck) pad_s=0.000"))
+            ending.cancel()
+        }
+
+        for (name, candidate, answer, expected) in [
+            ("subsecond Yeah is decoded", "Yeah.", "Yeah.", "Yeah."),
+            ("MMM confirms fast spelling", "Mm-hmm.", "MMM", "Mm-hmm."),
+            ("Yes confirms fast word", "Yeah.", "Yes.", "Yeah."),
+            ("empty verifier drops subsecond filler", "Yeah.", "", ""),
+        ] {
+            let (ending, cut) = try await checkedHead(seconds: 5, enableFast: true,
+                                                      pauseSamples: 6_400, pauseSeconds: 0.2)
+            push(Array(word.prefix(10_105 - (ending.recorded.count - cut))), to: ending)
+            let tail = Array(ending.recorded[cut...])
+            check("review \(name) has a 0.632s tail", tail.count == 10_105)
+            FakeASR.fastText = candidate; FakeASR.text = answer
+            let beforeWhisper = FakeASR.count
+            let beforeLog = Log.recorded.count
+            let result = try await ending.finish()
+            check("review \(name) output",
+                  ending.lastTail == expected && result == (expected.isEmpty ? "Checked head." : "Checked head. " + expected))
+            check("review \(name) verifies the original short audio", FakeASR.lock.withLock {
+                FakeASR.whisperAudio.dropFirst(beforeWhisper).elementsEqual([tail])
+            })
+            let logs = Log.recorded.dropFirst(beforeLog).filter { $0.hasPrefix("ending tail check:") }
+            let recheck = expected.isEmpty ? "dropped" : "confirmed"
+            check("review \(name) logs recheck and length", logs.count == 1
+                  && logs[0].hasSuffix("recheck=\(recheck) recheck_s=0.632 pad_s=0.000"))
+            ending.cancel()
+        }
+
+        FakeASR.text = "Yeah."
+        check("ordinary short Whisper retains the default end clip",
+              try await Transcriber.whisperText(WhisperKit(), word) == "")
+
+        let whole = Transcriber.Session(whisper: WhisperKit())
+        whole.fastFinisher = AsrManager()
+        push(word, to: whole)
+        FakeASR.fastText = "Yeah."; FakeASR.text = ""
+        let beforeWhole = FakeASR.count
+        let wholeText = try await whole.finish()
+        check("review whole Yeah survives empty Whisper", wholeText == "Yeah." && FakeASR.count == beforeWhole)
+        whole.cancel()
+
+        for (name, error) in [("engine error", failure as Error), ("cancellation", CancellationError()), ("Escape", failure)] {
+            let (ending, cut) = try await checkedHead(seconds: 5, enableFast: true)
+            let extra = 23_040 - (ending.recorded.count - cut)
+            push(noise(342, extra), to: ending)
+            FakeASR.fastText = "Yes."; FakeASR.endingError = error
+            let beforeWhisper = FakeASR.count
+            let beforeLog = Log.recorded.count
+            if name == "Escape" {
+                FakeASR.delay = 100; FakeASR.ignoreCancellation = true
+                let finishing = Task { try await ending.finish() }
+                check("review verifier in flight before Escape", try await until { FakeASR.count > beforeWhisper })
+                ending.cancel()
+                do { _ = try await finishing.value; check("review Escape discards fast candidate", false) }
+                catch { check("review Escape discards fast candidate", error is CancellationError && ending.lastTail.isEmpty) }
+            } else if name == "cancellation" {
+                do { _ = try await ending.finish(); check("review cancelled verifier discards fast candidate", false) }
+                catch { check("review cancelled verifier discards fast candidate", error is CancellationError && ending.lastTail.isEmpty) }
+            } else {
+                let result = try await ending.finish()
+                check("review verifier error keeps fast Yes", result == "Checked head. Yes." && !ending.endingLost && FakeASR.count == beforeWhisper + 1)
+                let logs = Log.recorded.dropFirst(beforeLog).filter { $0.hasPrefix("ending tail check:") }
+                check("review verifier error logs one keep for 1.440s", logs.count == 1
+                      && logs[0].contains("tail_s=1.440 ")
+                      && logs[0].hasSuffix("fast_words=1 filler=1 action=keep recheck=error recheck_s=1.440 pad_s=0.000"))
+            }
+            FakeASR.endingError = nil
+            ending.cancel()
+        }
     }
     @MainActor static func main() async throws {
         // Real caret and take-back adapters, using inert AX setters and readbacks.
@@ -934,6 +1098,62 @@ final class Calls: @unchecked Sendable {
         check("fast ending preserves checked head and joins new tail", joinedResult == "Whisper checked head. Fast complete tail.")
         check("fast input starts at exact committed boundary", FakeASR.lock.withLock { FakeASR.fastAudio.last == Array((headAudio + newTail).dropFirst(checkedSamples)) })
         joinedFast.cancel()
+
+        // Actual checked-head sessions. The synthetic engine answers are deliberately different.
+        for (name, addedAudio, enabled, fastText, whisperText, action, fastCalls, whisperCalls, expected) in [
+            ("silence", [Float](repeating: 0, count: 1024), true, "Yeah.", "Yeah.", "skip", 0, 0, ""),
+            ("below digital silence floor", [Float](repeating: 0.00009, count: 1024), false, "Yeah.", "Yeah.", "skip", 0, 0, ""),
+            ("low noise", noise(336, 1024).map { $0 * 0.012 }, true, "Yeah.", "", "whisper", 1, 1, ""),
+            ("Whisper silence", noise(337, 3200), true, "yEaH!", "", "whisper", 1, 1, ""),
+            ("Whisper confirms", noise(338, 3200), true, "yEaH!", "Yeah.", "keep", 1, 1, "yEaH!"),
+            ("Whisper cleans", noise(339, 3200), true, "yEaH!", "[Silence]", "whisper", 1, 1, ""),
+            ("fast phrase", noise(340, 3200), true, "Yeah, send it.", "No.", "keep", 1, 0, "Yeah, send it."),
+            ("slow engine", noise(341, 3200), false, "", "So, yeah.", "whisper", 0, 1, "So, yeah."),
+        ] {
+            let ending = Transcriber.Session(whisper: WhisperKit())
+            ending.drafter = AsrManager()
+            if enabled { ending.fastFinisher = AsrManager() }
+            ending.hints = "ending prompt"
+            FakeASR.text = "Checked head."
+            ending.streamDrafts(); ending.stream(Chunker())
+            push(headAudio, to: ending)
+            check("tail \(name) has a checked head", try await until { ending.written.count == 1 })
+            let cutSamples = FakeASR.lock.withLock { FakeASR.whisperAudio.last!.count }
+            push(addedAudio, to: ending)
+            let tailPCM = Array((headAudio + addedAudio).dropFirst(cutSamples))
+            FakeASR.fastText = fastText
+            FakeASR.text = whisperText
+            let beforeFast = FakeASR.lock.withLock { FakeASR.fastAudio.count }
+            let beforeWhisper = FakeASR.count
+            let beforeLog = Log.recorded.count
+            let result = try await ending.finish()
+            let actualFast = FakeASR.lock.withLock { Array(FakeASR.fastAudio.dropFirst(beforeFast)) }
+            let actualWhisper = FakeASR.lock.withLock { Array(FakeASR.whisperAudio.dropFirst(beforeWhisper)) }
+            check("tail \(name) exact engine calls and PCM",
+                  actualFast == Array(repeating: tailPCM, count: fastCalls)
+                  && actualWhisper == Array(repeating: tailPCM, count: whisperCalls))
+            check("tail \(name) output and piece",
+                  ending.lastTail == expected && result == (expected.isEmpty ? "Checked head." : "Checked head. " + expected))
+            if whisperCalls != 0 {
+                check("tail \(name) ordinary Whisper prompt", FakeASR.lock.withLock { FakeASR.lastEndingPrompt == "ending prompt" })
+            }
+            let logs = Log.recorded.dropFirst(beforeLog).filter { $0.hasPrefix("ending tail check:") }
+            let seconds = String(format: "%.3f", Double(tailPCM.count) / Double(Chunker.rate))
+            let filler = fastCalls == 1 && whisperCalls == 1
+            let words = filler ? 1 : (fastCalls == 1 ? 3 : 0)
+            let peak = String(format: "%.6f", Double(tailPCM.map { abs($0) }.max() ?? 0))
+            let recheck = filler ? (expected.isEmpty ? "dropped" : "confirmed") : "none"
+            let recheckSeconds = filler ? seconds : "0.000"
+            check("tail \(name) one numeric decision log",
+                  logs.count == 1
+                  && logs[0].hasPrefix("ending tail check: speech=\(action == "skip" ? 0 : 1) tail_s=\(seconds) peak=\(peak) ")
+                  && logs[0].range(of: #" rms=[0-9]+\.[0-9]{6} "#, options: .regularExpression) != nil
+                  && logs[0].hasSuffix("fast_words=\(words) filler=\(filler ? 1 : 0) action=\(action) recheck=\(recheck) recheck_s=\(recheckSeconds) pad_s=0.000"))
+            FakeASR.fastText = nil
+            ending.cancel()
+        }
+        try await endingReviewChecks()
+
         let cancelledFast = Transcriber.Session(whisper: WhisperKit())
         cancelledFast.fastFinisher = AsrManager(); push(fastPCM, to: cancelledFast)
         FakeASR.fastDelay = 100
@@ -947,7 +1167,8 @@ final class Calls: @unchecked Sendable {
 
         // Tail staging must never put non-cooperative inference ahead of foreground work.
         Transcriber.lastJob = 0
-        let tailAudio = noise(992, 8000) + [Float](repeating: 0, count: 8000)
+        // Exercise ordinary decoding and keep the one-second no-decode boundary in its own check.
+        let tailAudio = noise(992, 8000) + [Float](repeating: 0, count: 8_160)
         func staged(_ session: Transcriber.Session) async throws -> Bool {
             let logStart = Log.recorded.count
             session.drafter = AsrManager()
@@ -1311,7 +1532,8 @@ with tempfile.TemporaryDirectory(prefix="first-words-", dir=ROOT / ".build") as 
     source.write_text(bar_checks + "\n" + finish_checks + "\n" + pause_checks + "\n" + stubs.replace("__PRODUCTION_GATE__", gate) + session + "\n}\n" + recording + insert_stubs + replacement_adapter + "\n" + text_adapter + "\n" + finishing_adapter + "\n" + position_adapter + "\n" + takeback_adapter + "\n" + field_adapter + "\n" + return_adapter + "\n" + typing_chunks + "\n" + remember_adapter + "\n" + undo_adapter + "\n" + click_continue + "\n}\n" + click_adapter + "\n" + tests)
     core = ROOT / "Sources/VoiceCore"
     files = [core / name for name in ["BrowserMedia.swift", "BrowserActionReport.swift", "BrowserPauseOperation.swift", "BrowserResumeOperation.swift", "MediaPauseOwnership.swift", "MediaHold.swift", "MediaEcho.swift", "MediaAudio.swift", "MediaOpening.swift", "MediaGate.swift", "Chunker.swift", "DraftChunker.swift",
-                                    "Silence.swift", "FocusGate.swift", "CheckedTail.swift", "BoxText.swift", "FinishInBox.swift", "Fit.swift", "TalkingWords.swift", "EnterSend.swift", "LongTalk.swift", "BoxMatch.swift", "DictationEnding.swift", "TalkKeyState.swift", "DictationDelivery.swift", "TalkTimingTrace.swift", "TalkCapture.swift", "StartTargetWait.swift", "FastFinish.swift", "EditWait.swift", "SerialEdits.swift", "EditBoundary.swift", "DraftSafety.swift", "OwnWindowClicks.swift", "DraftInput.swift", "Names.swift", "Fillers.swift", "InsertMemory.swift"]]
+                                    "Silence.swift", "FocusGate.swift", "CheckedTail.swift", "EndingTail.swift", "BoxText.swift", "FinishInBox.swift", "Fit.swift", "TalkingWords.swift", "EnterSend.swift", "LongTalk.swift", "BoxMatch.swift", "DictationEnding.swift", "TalkKeyState.swift", "DictationDelivery.swift", "TalkTimingTrace.swift", "TalkCapture.swift", "StartTargetWait.swift", "FastFinish.swift", "EditWait.swift", "SerialEdits.swift", "EditBoundary.swift", "DraftSafety.swift", "OwnWindowClicks.swift", "DraftInput.swift", "Names.swift", "Fillers.swift", "InsertMemory.swift"]]
     subprocess.run(["xcrun", "swiftc", "-O", "-parse-as-library", "-swift-version", "5", str(source),
                     *map(str, files), "-o", str(tmp / "check")], cwd=ROOT, check=True)
-    subprocess.run([str(tmp / "check")], cwd=ROOT, check=True, env=os.environ)
+    fixtures = ROOT / "tools/fixtures"
+    subprocess.run([str(tmp / "check"), str(fixtures)], cwd=ROOT, check=True, env=os.environ)

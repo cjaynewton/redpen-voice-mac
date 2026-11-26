@@ -907,6 +907,8 @@ if let c = ch.cut(longTalk, from: 0) { check("chunk.forced", c >= 4 * 16000 && c
 check("chunk.fromLastCut", ch.cut(talk + tone(1), from: 6 * 16000) == nil)
 check("quiet.end", Chunker.endsQuiet(tone(2) + hush(0.5), from: 0) && !Chunker.endsQuiet(tone(2), from: 0) && !Chunker.endsQuiet(hush(2), from: 0))
 check("quiet.after", !Chunker.hasSpeech(tone(2) + hush(1), from: 2 * 16000 + 800, reference: 0) && Chunker.hasSpeech(tone(2) + hush(0.5) + tone(1), from: 2 * 16000 + 800, reference: 0))
+
+endingTailChecks(check)
 // How you talk: speech time and the pauses between stretches of speech.
 var tp = TalkProfile()
 tp.add(tone(2) + hush(0.3) + tone(2) + hush(1.0) + tone(1), words: 12)

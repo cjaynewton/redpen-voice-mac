@@ -46,7 +46,7 @@ final class Transcriber {
     /// Whisper's own "previous text" so it spells them the same way. Never typed out.
     /// Ending outcome numbers: 0 no stage, 2 stale stage, 4 staged PCM checked and awaited at stop.
     static func whisperText(_ whisper: WhisperKit, _ audio: [Float], prompt: String? = nil,
-                            endingOutcome: Int? = nil) async throws -> String {
+                            endingOutcome: Int? = nil, recheckingFiller: Bool = false) async throws -> String {
         guard !audio.isEmpty else { return "" }
         let seconds = Double(audio.count) / 16000
         let peak = audio.map { abs($0) }.max() ?? 0
@@ -57,6 +57,8 @@ final class Transcriber {
             decodeAudio.append(contentsOf: repeatElement(0, count: 20_000 - audio.count))
         }
         var options = whisperOptions(seconds: seconds)
+        // WhisperKit's default stops one second before the end. On a short recheck it would never decode.
+        if recheckingFiller { options.windowClipTime = 0 }
         if let prompt, !prompt.isEmpty, let tokens = whisper.tokenizer?.encode(text: " " + prompt.trimmingCharacters(in: .whitespaces)) {
             options.promptTokens = tokens
         }
@@ -1043,24 +1045,37 @@ final class Transcriber {
                 let speechSeconds = FastFinish.speechSeconds(audio)
                 let useFast = FastFinish.usesFast(enabled: fastFinisher != nil, available: fastFinisher != nil,
                                                    speechSeconds: speechSeconds)
+                var tailCheck = EndingTail(audio, from: min(cut, audio.count))
+                defer { Log.note(tailCheck.logLine) }
                 var tail: String?
-                var finishEngine = 0 // 0 Whisper, 1 Parakeet, 2 already checked Whisper
+                var fastCandidate: String?
+                var finishEngine = 0 // 0 Whisper, 1 Parakeet, 2 already checked Whisper, 3 skipped
                 // A checked Whisper tail costs nothing more and keeps the more accurate answer.
                 if let e = early, e.end <= audio.count, !Chunker.hasSpeech(audio, from: e.end, reference: cut) {
                     tail = e.text
                     finishEngine = 2
+                    tailCheck.keep()
                     Log.note("ending tail: reused=1 outcome=1 mono_ms=\(Log.ms(ProcessInfo.processInfo.systemUptime))")
+                }
+                if tail == nil, tailCheck.action == .skip {
+                    tail = ""
+                    finishEngine = 3
                 }
                 if tail == nil, useFast, let fastFinisher {
                     do {
                         // Same sealed, cleaned PCM and exact checked boundary as Whisper would consume.
                         // Keep every already checked piece. Only the uncommitted tail changes engine.
-                        tail = finalAudio.isEmpty ? "" : try await Transcriber.parakeetText(fastFinisher, finalAudio)
-                        if tail?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true,
+                        let fastText = finalAudio.isEmpty ? "" : try await Transcriber.parakeetText(fastFinisher, finalAudio)
+                        if fastText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                            FastFinish.speechSeconds(finalAudio) > 0 {
-                            tail = nil
                             Log.note("ending fast fallback: reason=2")
-                        } else { finishEngine = 1 }
+                        } else if tailCheck.keepFast(fastText) {
+                            tail = fastText
+                            finishEngine = 1
+                        } else {
+                            guard !lock.withLock({ cancelled }) else { throw CancellationError() }
+                            fastCandidate = fastText
+                        }
                     } catch {
                         // Failure cannot discard the remaining speech. Use the ordinary Whisper check once.
                         guard !lock.withLock({ cancelled }) else { throw CancellationError() }
@@ -1070,12 +1085,32 @@ final class Transcriber {
                 if tail == nil {
                     Log.note("ending tail: reused=0 outcome=\(outcome) mono_ms=\(Log.ms(ProcessInfo.processInfo.systemUptime))")
                     StartTrace.note(.tailReuse, gesture: traceID)
-                    do { tail = try await Transcriber.whisperText(whisper, finalAudio, prompt: Transcriber.prompt(hints, carry ? pieces.last : nil), endingOutcome: outcome) }
+                    do {
+                        let heard = try await Transcriber.whisperText(whisper, finalAudio,
+                            prompt: Transcriber.prompt(hints, carry ? pieces.last : nil),
+                            endingOutcome: outcome, recheckingFiller: fastCandidate != nil)
+                        tail = heard
+                        if let fastCandidate {
+                            tailCheck.recordRecheck(heard.isEmpty ? .dropped : .confirmed)
+                            if !heard.isEmpty {
+                                tail = fastCandidate
+                                finishEngine = 1
+                            }
+                        }
+                    }
                     catch {
-                        Log.note("engine: the ending failed, \(pieces.count) pieces kept")
-                        if pieces.isEmpty { throw error }
-                        tail = ""
-                        endingLost = true
+                        if let fastCandidate {
+                            guard !(error is CancellationError), !Task.isCancelled,
+                                  !lock.withLock({ cancelled }) else { throw CancellationError() }
+                            tail = fastCandidate
+                            tailCheck.recordRecheck(.error)
+                            finishEngine = 1
+                        } else {
+                            Log.note("engine: the ending failed, \(pieces.count) pieces kept")
+                            if pieces.isEmpty { throw error }
+                            tail = ""
+                            endingLost = true
+                        }
                     }
                 }
                 Log.note("ending finish: engine=\(finishEngine) ms=\(Log.ms(Date().timeIntervalSince(t0))) audio_s=\(String(format: "%.3f", Double(finalAudio.count) / Double(Chunker.rate))) speech_s=\(String(format: "%.3f", speechSeconds))")
