@@ -50,6 +50,12 @@ final class Transcriber {
         guard !audio.isEmpty else { return "" }
         let seconds = Double(audio.count) / 16000
         let peak = audio.map { abs($0) }.max() ?? 0
+        // WhisperKit skips its decode loop for clips of one second or less. Trailing zeroes let it
+        // decode the original samples while keeping its usual end-of-window guard.
+        var decodeAudio = audio
+        if audio.count <= Chunker.rate {
+            decodeAudio.append(contentsOf: repeatElement(0, count: 20_000 - audio.count))
+        }
         var options = whisperOptions(seconds: seconds)
         if let prompt, !prompt.isEmpty, let tokens = whisper.tokenizer?.encode(text: " " + prompt.trimmingCharacters(in: .whitespaces)) {
             options.promptTokens = tokens
@@ -65,12 +71,12 @@ final class Transcriber {
         do {
             // The Mac's AI chip now and then refuses a job when another app is using it ("ANE op async execution
             // failed"); one more try a moment later almost always works.
-            do { results = try await whisper.transcribe(audioArray: audio, decodeOptions: options) }
+            do { results = try await whisper.transcribe(audioArray: decodeAudio, decodeOptions: options) }
             catch {
                 try Task.checkCancellation()
                 Log.note("engine: whisper failed once, trying again")
                 try await Task.sleep(for: .milliseconds(150))
-                results = try await whisper.transcribe(audioArray: audio, decodeOptions: options)
+                results = try await whisper.transcribe(audioArray: decodeAudio, decodeOptions: options)
             }
         } catch { await gate.release(); throw error }
         lastJob = Date().timeIntervalSince(started)
@@ -79,7 +85,8 @@ final class Transcriber {
         // window), the decoder, and fallbacks (Whisper decoding again at a higher temperature).
         if let t = results.first?.timings {
             let ms = Log.ms
-            Log.note("engine job: \(String(format: "%.1f", seconds))s audio, in line \(ms(started.timeIntervalSince(queued)))ms, whisper \(ms(lastJob))ms (encode \(ms(t.encoding))ms x\(Log.int(t.totalEncodingRuns)), decode \(ms(t.decodingLoop))ms, fallbacks \(Log.int(t.totalDecodingFallbacks)), first word \(ms(t.firstTokenTime - t.pipelineStart))ms)")
+            let padding = decodeAudio.count == audio.count ? "" : " padded_samples=\(audio.count)->\(decodeAudio.count)"
+            Log.note("engine job: \(String(format: "%.1f", seconds))s audio, in line \(ms(started.timeIntervalSince(queued)))ms, whisper \(ms(lastJob))ms (encode \(ms(t.encoding))ms x\(Log.int(t.totalEncodingRuns)), decode \(ms(t.decodingLoop))ms, fallbacks \(Log.int(t.totalDecodingFallbacks)), first word \(ms(t.firstTokenTime - t.pipelineStart))ms)\(padding)")
         }
         let text = Silence.clean(joined(results), peak: peak)
         // Whisper skips a stretch it judges to be silence. A short, quiet sentence can be skipped whole (3 of 1,100
@@ -95,7 +102,7 @@ final class Transcriber {
         if let endingOutcome { Log.note("ending check retry: in line \(retryInLine)ms outcome=\(endingOutcome)") }
         do {
             try Task.checkCancellation()
-            let again = try await whisper.transcribe(audioArray: audio, decodeOptions: retry)
+            let again = try await whisper.transcribe(audioArray: decodeAudio, decodeOptions: retry)
             await gate.release()
             return Silence.clean(joined(again), peak: peak)
         } catch { await gate.release(); throw error }

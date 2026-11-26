@@ -483,3 +483,9 @@
 - Each pause ask now writes down the process it is sent to (process id and start time) before sending. A release looks up its own ask first, then the asks it inherited, and goes to that Chrome if it is still running. A process id that was reused has a different start time and does not match. With none of them running, the old order decides.
 - The last confirmed Chrome is still set only by a confirmed pause, so a test copy that timed out never outranks the real one on the next pause.
 - Not changed: a known-tab call still stops at the first window it cannot read, as the old runner did. A second press while one Chrome holds a pause and another makes sound still asks the one making sound.
+
+## 2026-11-26 [codex] Whisper drops tails of one second or less
+
+- WhisperKit 1.1.1 skips the decode loop at 16,000 samples or fewer. A dictation over 20 seconds can reach that cutoff after earlier pieces have been checked.
+- The shared Whisper call sends 20,000 samples for those clips, adding zeros after the original audio. Both retries use the same padded input. Silence cleanup still measures the original clip. The job log records the original and padded sample counts.
+- Keep padding in the shared call when combining this branch with the fake-Yeah recheck. The final recheck should use the same padding as every other Whisper call.
