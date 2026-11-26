@@ -6,7 +6,7 @@ public enum Silence {
     /// Phrases Whisper is known to invent from silence and noise. Dropped only when the audio was quiet, so a real
     /// "Thank you." said out loud still goes through.
     static let invented: Set<String> = [
-        "thank you", "thank you so much", "thanks", "thanks for watching", "thank you for watching",
+        "thank", "thank you", "thank you so much", "thanks", "thanks for watching", "thank you for watching",
         "thank you very much", "bye", "you", "so", "okay", "oh", "subtitles by the amara.org community",
     ]
 

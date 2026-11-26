@@ -30,6 +30,7 @@ transcriber_source = (ROOT / "Sources/RedpenVoice/Transcriber.swift").read_text(
 insert_source_early = (ROOT / "Sources/RedpenVoice/Insert.swift").read_text()
 session = block(transcriber_source, "final class Session:")
 gate = block(transcriber_source, "actor Gate {")
+whisper_input = block(transcriber_source, "private static func whisperInput(")
 recording = block((ROOT / "Sources/RedpenVoice/SoundTap.swift").read_text(), "final class Recording:")
 # Passive source contracts for the real AppDelegate/adapter path, alongside runtime audio/state checks below.
 app_source = (ROOT / "Sources/RedpenVoice/main.swift").read_text()
@@ -263,6 +264,7 @@ enum FakeASR {
     static let lock = NSLock()
     static var calls = 0
     static var whisperAudio: [[Float]] = []
+    static var lastWhisperDecodeCount = 0
     static var lastEndingPrompt: String?
     static var endingError: Error?
     static var fastAudio: [[Float]] = []
@@ -288,13 +290,17 @@ enum Transcriber {
     static var lastJob = 10.0
     static func prompt(_ hints: String, _ previous: String?) -> String { hints }
     static func whisperText(_ w: WhisperKit, _ a: [Float], prompt: String? = nil,
-                            endingOutcome: Int? = nil, recheckingFiller: Bool = false) async throws -> String {
+                            endingOutcome: Int? = nil, recheckingFiller: Bool = false,
+                            onPadding: ((Int) -> Void)? = nil) async throws -> String {
+        guard !a.isEmpty, let decodeAudio = whisperInput(a, recheckingFiller: recheckingFiller) else { return "" }
         let inLine = try await gate.acquire()
         if let endingOutcome { Log.note("ending check: in line \(inLine)ms outcome=\(endingOutcome)") }
         do {
             try Task.checkCancellation()
+            onPadding?(decodeAudio.count - a.count)
             FakeASR.lock.withLock {
                 FakeASR.calls += 1; FakeASR.whisperAudio.append(a)
+                FakeASR.lastWhisperDecodeCount = decodeAudio.count
                 if endingOutcome != nil { FakeASR.lastEndingPrompt = prompt }
             }
             if FakeASR.delay > 0 {
@@ -308,7 +314,7 @@ enum Transcriber {
             if !FakeASR.ignoreCancellation { try Task.checkCancellation() }
             if endingOutcome != nil, let error = FakeASR.endingError { throw error }
             // WhisperKit's ordinary one-second end clip prevents decoding tails this short.
-            let text = try a.count <= Chunker.rate && !recheckingFiller ? ""
+            let text = try decodeAudio.count <= Chunker.rate && !recheckingFiller ? ""
                 : Silence.clean(FakeASR.read(a), peak: a.map { abs($0) }.max() ?? 0)
             await gate.release()
             return text
@@ -320,6 +326,7 @@ enum Transcriber {
         if FakeASR.fastFails { throw NSError(domain: "synthetic-fast", code: 1) }
         return FakeASR.fastEmpty ? "" : try FakeASR.fastText ?? FakeASR.read(a)
     }
+    __PRODUCTION_WHISPER_INPUT__
     __PRODUCTION_GATE__
     static let gate = Gate()
     final class Once {
@@ -608,6 +615,7 @@ final class Calls: @unchecked Sendable {
                   ending.lastTail == expected && result == (expected.isEmpty ? "Checked head." : "Checked head. " + expected))
             check("review \(name) verifies the original short audio", FakeASR.lock.withLock {
                 FakeASR.whisperAudio.dropFirst(beforeWhisper).elementsEqual([tail])
+                && FakeASR.lastWhisperDecodeCount == tail.count
             })
             let logs = Log.recorded.dropFirst(beforeLog).filter { $0.hasPrefix("ending tail check:") }
             let recheck = expected.isEmpty ? "dropped" : "confirmed"
@@ -616,9 +624,10 @@ final class Calls: @unchecked Sendable {
             ending.cancel()
         }
 
-        FakeASR.text = "Yeah."
-        check("ordinary short Whisper retains the default end clip",
-              try await Transcriber.whisperText(WhisperKit(), word) == "")
+        FakeASR.text = "Yes."
+        let ordinary = try await Transcriber.whisperText(WhisperKit(), word)
+        check("ordinary short Whisper decodes through padding and retains the default end clip",
+              ordinary == "Yes." && FakeASR.lock.withLock { FakeASR.lastWhisperDecodeCount == 20_000 })
 
         let whole = Transcriber.Session(whisper: WhisperKit())
         whole.fastFinisher = AsrManager()
@@ -1144,11 +1153,13 @@ final class Calls: @unchecked Sendable {
             let peak = String(format: "%.6f", Double(tailPCM.map { abs($0) }.max() ?? 0))
             let recheck = filler ? (expected.isEmpty ? "dropped" : "confirmed") : "none"
             let recheckSeconds = filler ? seconds : "0.000"
+            let padSamples = whisperCalls == 1 && !filler && tailPCM.count <= Chunker.rate ? 20_000 - tailPCM.count : 0
+            let padSeconds = String(format: "%.3f", Double(padSamples) / Double(Chunker.rate))
             check("tail \(name) one numeric decision log",
                   logs.count == 1
                   && logs[0].hasPrefix("ending tail check: speech=\(action == "skip" ? 0 : 1) tail_s=\(seconds) peak=\(peak) ")
                   && logs[0].range(of: #" rms=[0-9]+\.[0-9]{6} "#, options: .regularExpression) != nil
-                  && logs[0].hasSuffix("fast_words=\(words) filler=\(filler ? 1 : 0) action=\(action) recheck=\(recheck) recheck_s=\(recheckSeconds) pad_s=0.000"))
+                  && logs[0].hasSuffix("fast_words=\(words) filler=\(filler ? 1 : 0) action=\(action) recheck=\(recheck) recheck_s=\(recheckSeconds) pad_s=\(padSeconds)"))
             FakeASR.fastText = nil
             ending.cancel()
         }
@@ -1529,7 +1540,7 @@ with tempfile.TemporaryDirectory(prefix="first-words-", dir=ROOT / ".build") as 
     typing_chunks = block(insert_source, "static func typingChunks(")
     undo_adapter = block(insert_source, "static func undoLast(")
     remember_adapter = block(insert_source, "static func remember(")
-    source.write_text(bar_checks + "\n" + finish_checks + "\n" + pause_checks + "\n" + stubs.replace("__PRODUCTION_GATE__", gate) + session + "\n}\n" + recording + insert_stubs + replacement_adapter + "\n" + text_adapter + "\n" + finishing_adapter + "\n" + position_adapter + "\n" + takeback_adapter + "\n" + field_adapter + "\n" + return_adapter + "\n" + typing_chunks + "\n" + remember_adapter + "\n" + undo_adapter + "\n" + click_continue + "\n}\n" + click_adapter + "\n" + tests)
+    source.write_text(bar_checks + "\n" + finish_checks + "\n" + pause_checks + "\n" + stubs.replace("__PRODUCTION_GATE__", gate).replace("__PRODUCTION_WHISPER_INPUT__", whisper_input) + session + "\n}\n" + recording + insert_stubs + replacement_adapter + "\n" + text_adapter + "\n" + finishing_adapter + "\n" + position_adapter + "\n" + takeback_adapter + "\n" + field_adapter + "\n" + return_adapter + "\n" + typing_chunks + "\n" + remember_adapter + "\n" + undo_adapter + "\n" + click_continue + "\n}\n" + click_adapter + "\n" + tests)
     core = ROOT / "Sources/VoiceCore"
     files = [core / name for name in ["BrowserMedia.swift", "BrowserActionReport.swift", "BrowserPauseOperation.swift", "BrowserResumeOperation.swift", "MediaPauseOwnership.swift", "MediaHold.swift", "MediaEcho.swift", "MediaAudio.swift", "MediaOpening.swift", "MediaGate.swift", "Chunker.swift", "DraftChunker.swift",
                                     "Silence.swift", "FocusGate.swift", "CheckedTail.swift", "EndingTail.swift", "BoxText.swift", "FinishInBox.swift", "Fit.swift", "TalkingWords.swift", "EnterSend.swift", "LongTalk.swift", "BoxMatch.swift", "DictationEnding.swift", "TalkKeyState.swift", "DictationDelivery.swift", "TalkTimingTrace.swift", "TalkCapture.swift", "StartTargetWait.swift", "FastFinish.swift", "EditWait.swift", "SerialEdits.swift", "EditBoundary.swift", "DraftSafety.swift", "OwnWindowClicks.swift", "DraftInput.swift", "Names.swift", "Fillers.swift", "InsertMemory.swift"]]

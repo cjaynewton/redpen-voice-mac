@@ -24,6 +24,7 @@ public struct EndingTail {
     private var fastWords = 0
     private var filler = false
     private var recheck: Recheck = .none
+    private var paddedSamples = 0
 
     public init(_ audio: [Float], from cut: Int) {
         hasCheckedCut = cut > 0
@@ -56,11 +57,14 @@ public struct EndingTail {
         if outcome == .confirmed || outcome == .error { keep() }
     }
 
+    public mutating func recordPadding(_ samples: Int) { paddedSamples = samples }
+
     public var logLine: String {
         let seconds = String(format: "%.3f", Double(sampleCount) / Double(Chunker.rate))
         let level = String(format: "peak=%.6f rms=%.6f", peak, loudestFrameRMS)
         let recheckSeconds = recheck == .none ? "0.000" : seconds
-        return "ending tail check: speech=\(hasSpeech ? 1 : 0) tail_s=\(seconds) \(level) fast_words=\(fastWords) filler=\(filler ? 1 : 0) action=\(action.rawValue) recheck=\(recheck.rawValue) recheck_s=\(recheckSeconds) pad_s=0.000"
+        let padSeconds = String(format: "%.3f", Double(paddedSamples) / Double(Chunker.rate))
+        return "ending tail check: speech=\(hasSpeech ? 1 : 0) tail_s=\(seconds) \(level) fast_words=\(fastWords) filler=\(filler ? 1 : 0) action=\(action.rawValue) recheck=\(recheck.rawValue) recheck_s=\(recheckSeconds) pad_s=\(padSeconds)"
     }
 
     private static func levels(in tail: ArraySlice<Float>) -> (peak: Double, rms: Double, unclear: Bool) {

@@ -42,20 +42,36 @@ final class Transcriber {
                         chunkingStrategy: seconds > 29 ? .vad : nil)
     }
 
+    private static func whisperInput(_ audio: [Float], recheckingFiller: Bool) -> [Float]? {
+        guard !recheckingFiller, audio.count <= Chunker.rate else { return audio }
+        // Only skip if setting aside a single isolated sample leaves near-digital silence.
+        // A nonfinite sample is ambiguous and follows the usual decoding path.
+        var foundSample = false
+        for sample in audio where !sample.isFinite || abs(sample) >= 0.0001 {
+            if foundSample || !sample.isFinite {
+                return audio + [Float](repeating: 0, count: 20_000 - audio.count)
+            }
+            foundSample = true
+        }
+        return nil
+    }
+
     /// `prompt`: words Whisper should expect (names from your list and the screen, the words just before), passed as
     /// Whisper's own "previous text" so it spells them the same way. Never typed out.
     /// Ending outcome numbers: 0 no stage, 2 stale stage, 4 staged PCM checked and awaited at stop.
     static func whisperText(_ whisper: WhisperKit, _ audio: [Float], prompt: String? = nil,
-                            endingOutcome: Int? = nil, recheckingFiller: Bool = false) async throws -> String {
+                            endingOutcome: Int? = nil, recheckingFiller: Bool = false,
+                            onPadding: ((Int) -> Void)? = nil) async throws -> String {
         guard !audio.isEmpty else { return "" }
+        // Ordinary short clips need trailing zeroes to pass WhisperKit's default one-second clip.
+        // Keep the filler recheck's zero end clip on the original PCM.
+        guard let decodeAudio = whisperInput(audio, recheckingFiller: recheckingFiller) else {
+            try Task.checkCancellation()
+            Log.note("engine: whisper skipped near-digital silence samples=\(audio.count)")
+            return ""
+        }
         let seconds = Double(audio.count) / 16000
         let peak = audio.map { abs($0) }.max() ?? 0
-        // WhisperKit skips its decode loop for clips of one second or less. Trailing zeroes let it
-        // decode the original samples while keeping its usual end-of-window guard.
-        var decodeAudio = audio
-        if audio.count <= Chunker.rate {
-            decodeAudio.append(contentsOf: repeatElement(0, count: 20_000 - audio.count))
-        }
         var options = whisperOptions(seconds: seconds)
         // WhisperKit's default stops one second before the end. On a short recheck it would never decode.
         if recheckingFiller { options.windowClipTime = 0 }
@@ -68,6 +84,7 @@ final class Transcriber {
         let inLine = try await gate.acquire()
         if let endingOutcome { Log.note("ending check: in line \(inLine)ms outcome=\(endingOutcome)") }
         do { try Task.checkCancellation() } catch { await gate.release(); throw error }
+        onPadding?(decodeAudio.count - audio.count)
         let started = Date()
         let results: [TranscriptionResult]
         do {
@@ -1088,7 +1105,8 @@ final class Transcriber {
                     do {
                         let heard = try await Transcriber.whisperText(whisper, finalAudio,
                             prompt: Transcriber.prompt(hints, carry ? pieces.last : nil),
-                            endingOutcome: outcome, recheckingFiller: fastCandidate != nil)
+                            endingOutcome: outcome, recheckingFiller: fastCandidate != nil,
+                            onPadding: { tailCheck.recordPadding($0) })
                         tail = heard
                         if let fastCandidate {
                             tailCheck.recordRecheck(heard.isEmpty ? .dropped : .confirmed)

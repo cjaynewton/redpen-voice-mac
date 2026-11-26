@@ -509,3 +509,9 @@
 
 - WhisperKit defaults to a one-second end clip. Filler verification alone sets that clip to zero and sends the original PCM. A non-empty cleaned hearing confirms Parakeet's exact word. The log records the outcome, input duration, and zero padding.
 - Gain to peak 0.3 with a 1,500x cap rescued the 0.0002 spoken fixtures but turned speech-free noise into a non-empty cleaned hearing. The release path keeps the original levels, so exceptionally quiet real fillers can still be dropped by an empty verification.
+
+## 2026-11-26 [codex] Combined Whisper endings
+
+- Ordinary Whisper clips up to one second get trailing zeros to reach 20,000 samples. The filler recheck keeps the original PCM and uses a zero end clip. The ending log reports the actual padding.
+- An ordinary short clip is skipped only when all but at most one sample are below 0.0001. More than one above-floor sample or a nonfinite sample still reaches Whisper. Quiet bare “Thank” is handled by the existing silence cleaner.
+- The recheck uses the original gain. The quiet-word retries remain an option for the owner to evaluate separately.
