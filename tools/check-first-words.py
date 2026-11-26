@@ -502,14 +502,22 @@ final class Calls: @unchecked Sendable {
         return test()
     }
     @MainActor static func endingReviewChecks() async throws {
-        // The reviewer's synthesized "Yeah", 16 kHz mono PCM, scaled to its repro peak of 0.032.
-        let bytes = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
-        let pcm: [Float] = stride(from: 0, to: bytes.count, by: 2).map { index in
-            let bits = UInt16(bytes[index]) | (UInt16(bytes[index + 1]) << 8)
-            return Float(Int16(bitPattern: bits))
+        // Reviewers' synthesized words, stored as 16 kHz mono signed 16-bit little-endian PCM.
+        let fixtures = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+        func readPCM(_ name: String) throws -> [Float] {
+            let bytes = try Data(contentsOf: fixtures.appendingPathComponent(name))
+            return stride(from: 0, to: bytes.count, by: 2).map { index in
+                let bits = UInt16(bytes[index]) | (UInt16(bytes[index + 1]) << 8)
+                return Float(Int16(bitPattern: bits))
+            }
         }
-        let scale: Float = 0.032 / pcm.map { abs($0) }.max()!
-        let word = pcm.map { $0 * scale }
+        func scaled(_ pcm: [Float], to peak: Float) -> [Float] {
+            let scale = peak / pcm.map { abs($0) }.max()!
+            return pcm.map { $0 * scale }
+        }
+        let yeah = try readPCM("ending-yeah.s16le")
+        let tuesday = try readPCM("ending-tuesday.s16le")
+        let word = scaled(yeah, to: 0.032)
         check("review spoken fixture length", word.count == 10_105)
         let failure = NSError(domain: "synthetic-verifier", code: 1)
         defer {
@@ -546,6 +554,34 @@ final class Calls: @unchecked Sendable {
             check("review soft word after \(seconds)s fast=\(enabled) reaches engine", exactCalls && result == "Checked head. Yeah." && !ending.endingLost)
             let logs = Log.recorded.dropFirst(beforeLog).filter { $0.hasPrefix("ending tail check:") }
             check("review soft word after \(seconds)s logs measured levels", logs.count == 1 && logs[0].contains(" peak=0.032000 rms="))
+            ending.cancel()
+        }
+
+        // Match the exact checked tail that CPU Parakeet decoded in review, including 0.780 s of pad.
+        for (text, pcm, verify, seconds, rms) in [
+            ("Yeah.", yeah, true, "1.412", "0.001140"),
+            ("Tuesday", tuesday, false, "1.546", "0.001312"),
+        ] {
+            let (ending, cut) = try await checkedHead(seconds: 5, enableFast: true)
+            let quietWord = scaled(pcm, to: 0.0029)
+            push(quietWord, to: ending)
+            let exactTail = [Float](repeating: 0, count: 12_480) + quietWord
+            check("review low-level \(text) matches checked PCM", ending.recorded[cut...].elementsEqual(exactTail))
+            FakeASR.fastText = text; FakeASR.text = verify ? text : ""
+            let beforeFast = FakeASR.lock.withLock { FakeASR.fastAudio.count }
+            let beforeWhisper = FakeASR.count
+            let beforeLog = Log.recorded.count
+            let result = try await ending.finish()
+            let exactCalls = FakeASR.lock.withLock {
+                FakeASR.fastAudio.dropFirst(beforeFast).elementsEqual([exactTail])
+                && FakeASR.whisperAudio.dropFirst(beforeWhisper).elementsEqual(verify ? [exactTail] : [])
+            }
+            check("review low-level \(text) reaches engine and lands", exactCalls && result == "Checked head. " + text && !ending.endingLost)
+            let logs = Log.recorded.dropFirst(beforeLog).filter { $0.hasPrefix("ending tail check:") }
+            let action = verify ? "whisper" : "keep"
+            check("review low-level \(text) logs levels and action", logs.count == 1
+                  && logs[0].contains("tail_s=\(seconds) peak=0.002900 rms=\(rms) ")
+                  && logs[0].hasSuffix("action=\(action)"))
             ending.cancel()
         }
 
@@ -1030,7 +1066,8 @@ final class Calls: @unchecked Sendable {
         // Actual checked-head sessions. The synthetic engine answers are deliberately different.
         for (name, addedAudio, enabled, fastText, whisperText, action, fastCalls, whisperCalls, expected) in [
             ("silence", [Float](repeating: 0, count: 1024), true, "Yeah.", "Yeah.", "skip", 0, 0, ""),
-            ("low noise", noise(336, 1024).map { $0 * 0.012 }, false, "Yeah.", "Yeah.", "skip", 0, 0, ""),
+            ("below digital silence floor", [Float](repeating: 0.00009, count: 1024), false, "Yeah.", "Yeah.", "skip", 0, 0, ""),
+            ("low noise", noise(336, 1024).map { $0 * 0.012 }, true, "Yeah.", "", "whisper", 1, 1, ""),
             ("Whisper silence", noise(337, 3200), true, "yEaH!", "", "whisper", 1, 1, ""),
             ("Whisper confirms", noise(338, 3200), true, "yEaH!", "Yeah.", "whisper", 1, 1, "Yeah."),
             ("Whisper cleans", noise(339, 3200), true, "yEaH!", "[Silence]", "whisper", 1, 1, ""),
@@ -1459,5 +1496,5 @@ with tempfile.TemporaryDirectory(prefix="first-words-", dir=ROOT / ".build") as 
                                     "Silence.swift", "FocusGate.swift", "CheckedTail.swift", "EndingTail.swift", "BoxText.swift", "FinishInBox.swift", "Fit.swift", "TalkingWords.swift", "EnterSend.swift", "LongTalk.swift", "BoxMatch.swift", "DictationEnding.swift", "TalkKeyState.swift", "DictationDelivery.swift", "TalkTimingTrace.swift", "TalkCapture.swift", "StartTargetWait.swift", "FastFinish.swift", "EditWait.swift", "SerialEdits.swift", "EditBoundary.swift", "DraftSafety.swift", "OwnWindowClicks.swift", "DraftInput.swift", "Names.swift", "Fillers.swift", "InsertMemory.swift"]]
     subprocess.run(["xcrun", "swiftc", "-O", "-parse-as-library", "-swift-version", "5", str(source),
                     *map(str, files), "-o", str(tmp / "check")], cwd=ROOT, check=True)
-    fixture = ROOT / "tools/fixtures/ending-yeah.s16le"
-    subprocess.run([str(tmp / "check"), str(fixture)], cwd=ROOT, check=True, env=os.environ)
+    fixtures = ROOT / "tools/fixtures"
+    subprocess.run([str(tmp / "check"), str(fixtures)], cwd=ROOT, check=True, env=os.environ)

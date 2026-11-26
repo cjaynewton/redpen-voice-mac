@@ -7,9 +7,8 @@ public struct EndingTail {
     }
 
     private static let fillerLimit = 3 * Chunker.rate / 2
-    // Treat anything near these low, absolute floors as possible speech. Earlier audio can be much louder.
-    private static let silencePeak = 0.003
-    private static let silenceRMS = 0.0015
+    // Even very quiet words can decode. Only treat effectively digital silence as skippable.
+    private static let silencePeak: Float = 0.0001
     private static let fillers: Set<String> = ["yeah", "yes", "yep", "okay", "ok", "mm", "mm-hmm", "uh-huh"]
     private static let fillerEdges = CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines)
     private let hasCheckedCut: Bool
@@ -27,7 +26,7 @@ public struct EndingTail {
         let levels = Self.levels(in: audio[cut...])
         peak = levels.peak
         loudestFrameRMS = levels.rms
-        hasSpeech = levels.unclear || peak >= Self.silencePeak || loudestFrameRMS >= Self.silenceRMS
+        hasSpeech = levels.unclear || peak >= Double(Self.silencePeak)
         // A session with no checked cut still uses its ordinary whole-dictation path.
         action = hasCheckedCut && !hasSpeech ? .skip : .whisper
     }

@@ -494,3 +494,7 @@
 
 - Measuring a tail against loud earlier speech skipped the reviewer's soft 0.632 s word after 5 s and 30 s of louder audio. The check now measures the tail alone and skips only below both 0.003 peak and 0.0015 maximum frame RMS. It includes the partial final frame and logs both levels.
 - The filler recheck applies only after a checked cut. A successful empty Whisper result stands. A verifier error keeps Parakeet's candidate unless cancelled. The Session checks use the reviewer's synthesized word and stub engines.
+
+## 2026-11-26 [codex] D-2285 digital silence only
+
+- CPU Parakeet decoded the reviewer's padded "Yeah" and "Tuesday" at peak 0.0029, below the previous skip rule. A checked tail now skips only below peak 0.0001. Frame RMS stays in the decision log. The regressions use the same PCM, including the 0.780 s pad, through the Session with stub engines.
