@@ -483,3 +483,9 @@
 - Each pause ask now writes down the process it is sent to (process id and start time) before sending. A release looks up its own ask first, then the asks it inherited, and goes to that Chrome if it is still running. A process id that was reused has a different start time and does not match. With none of them running, the old order decides.
 - The last confirmed Chrome is still set only by a confirmed pause, so a test copy that timed out never outranks the real one on the next pause.
 - Not changed: a known-tab call still stops at the first window it cannot read, as the old runner did. A second press while one Chrome holds a pause and another makes sound still asks the one making sound.
+
+## 2026-11-26 [codex] D-2285 Whisper ending tails
+
+- After a checked cut, the release tail uses Chunker's speech threshold relative to the preceding talk. A quiet tail calls neither engine. The final partial frame is included so release does not hide its sound.
+- A lone filler from Parakeet on up to 1.5 seconds of ending audio uses the ordinary Whisper ending with the same audio and prompt. The decision log records the route, duration and counts. The saved history has text only, so live speech accuracy remains unverified.
+- An isolated CPU run of Parakeet v2 on 8,000 zero samples returned raw "Okay." The existing silence cleaner removes that result at a zero peak. The probe shows the model can generate a filler from silence.

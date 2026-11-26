@@ -262,7 +262,9 @@ enum FakeASR {
     static let lock = NSLock()
     static var calls = 0
     static var whisperAudio: [[Float]] = []
+    static var lastEndingPrompt: String?
     static var fastAudio: [[Float]] = []
+    static var fastText: String?
     static var fastDelay = 0
     static var fastFails = false
     static var fastEmpty = false
@@ -289,7 +291,10 @@ enum Transcriber {
         if let endingOutcome { Log.note("ending check: in line \(inLine)ms outcome=\(endingOutcome)") }
         do {
             try Task.checkCancellation()
-            FakeASR.lock.withLock { FakeASR.calls += 1; FakeASR.whisperAudio.append(a) }
+            FakeASR.lock.withLock {
+                FakeASR.calls += 1; FakeASR.whisperAudio.append(a)
+                if endingOutcome != nil { FakeASR.lastEndingPrompt = prompt }
+            }
             if FakeASR.delay > 0 {
                 if FakeASR.ignoreCancellation {
                     let delay = FakeASR.delay
@@ -299,7 +304,7 @@ enum Transcriber {
                 else { try await Task.sleep(for: .milliseconds(FakeASR.delay)) }
             }
             if !FakeASR.ignoreCancellation { try Task.checkCancellation() }
-            let text = try FakeASR.read(a)
+            let text = try Silence.clean(FakeASR.read(a), peak: a.map { abs($0) }.max() ?? 0)
             await gate.release()
             return text
         } catch { await gate.release(); throw error }
@@ -308,7 +313,7 @@ enum Transcriber {
         FakeASR.lock.withLock { FakeASR.fastAudio.append(a) }
         if FakeASR.fastDelay > 0 { try await Task.sleep(for: .milliseconds(FakeASR.fastDelay)) }
         if FakeASR.fastFails { throw NSError(domain: "synthetic-fast", code: 1) }
-        return FakeASR.fastEmpty ? "" : try FakeASR.read(a)
+        return FakeASR.fastEmpty ? "" : try FakeASR.fastText ?? FakeASR.read(a)
     }
     __PRODUCTION_GATE__
     static let gate = Gate()
@@ -934,6 +939,54 @@ final class Calls: @unchecked Sendable {
         check("fast ending preserves checked head and joins new tail", joinedResult == "Whisper checked head. Fast complete tail.")
         check("fast input starts at exact committed boundary", FakeASR.lock.withLock { FakeASR.fastAudio.last == Array((headAudio + newTail).dropFirst(checkedSamples)) })
         joinedFast.cancel()
+
+        // Actual checked-head sessions. The synthetic engine answers are deliberately different.
+        for (name, addedAudio, enabled, fastText, whisperText, action, fastCalls, whisperCalls, expected) in [
+            ("silence", [Float](repeating: 0, count: 1024), true, "Yeah.", "Yeah.", "skip", 0, 0, ""),
+            ("low noise", noise(336, 1024).map { $0 * 0.035 }, false, "Yeah.", "Yeah.", "skip", 0, 0, ""),
+            ("Whisper silence", noise(337, 3200), true, "yEaH!", "", "whisper", 1, 1, ""),
+            ("Whisper confirms", noise(338, 3200), true, "yEaH!", "Yeah.", "whisper", 1, 1, "Yeah."),
+            ("Whisper cleans", noise(339, 3200), true, "yEaH!", "[Silence]", "whisper", 1, 1, ""),
+            ("fast phrase", noise(340, 3200), true, "Yeah, send it.", "No.", "keep", 1, 0, "Yeah, send it."),
+            ("slow engine", noise(341, 3200), false, "", "So, yeah.", "whisper", 0, 1, "So, yeah."),
+        ] {
+            let ending = Transcriber.Session(whisper: WhisperKit())
+            ending.drafter = AsrManager()
+            if enabled { ending.fastFinisher = AsrManager() }
+            ending.hints = "ending prompt"
+            FakeASR.text = "Checked head."
+            ending.streamDrafts(); ending.stream(Chunker())
+            push(headAudio, to: ending)
+            check("tail \(name) has a checked head", try await until { ending.written.count == 1 })
+            let cutSamples = FakeASR.lock.withLock { FakeASR.whisperAudio.last!.count }
+            push(addedAudio, to: ending)
+            let tailPCM = Array((headAudio + addedAudio).dropFirst(cutSamples))
+            FakeASR.fastText = fastText
+            FakeASR.text = whisperText
+            let beforeFast = FakeASR.lock.withLock { FakeASR.fastAudio.count }
+            let beforeWhisper = FakeASR.count
+            let beforeLog = Log.recorded.count
+            let result = try await ending.finish()
+            let actualFast = FakeASR.lock.withLock { Array(FakeASR.fastAudio.dropFirst(beforeFast)) }
+            let actualWhisper = FakeASR.lock.withLock { Array(FakeASR.whisperAudio.dropFirst(beforeWhisper)) }
+            check("tail \(name) exact engine calls and PCM",
+                  actualFast == Array(repeating: tailPCM, count: fastCalls)
+                  && actualWhisper == Array(repeating: tailPCM, count: whisperCalls))
+            check("tail \(name) output and piece",
+                  ending.lastTail == expected && result == (expected.isEmpty ? "Checked head." : "Checked head. " + expected))
+            if whisperCalls != 0 {
+                check("tail \(name) ordinary Whisper prompt", FakeASR.lock.withLock { FakeASR.lastEndingPrompt == "ending prompt" })
+            }
+            let logs = Log.recorded.dropFirst(beforeLog).filter { $0.hasPrefix("ending tail check:") }
+            let seconds = String(format: "%.3f", Double(tailPCM.count) / Double(Chunker.rate))
+            let filler = fastCalls == 1 && action == "whisper"
+            let words = filler ? 1 : (fastCalls == 1 ? 3 : 0)
+            check("tail \(name) one numeric decision log",
+                  logs == ["ending tail check: speech=\(action == "skip" ? 0 : 1) tail_s=\(seconds) fast_words=\(words) filler=\(filler ? 1 : 0) action=\(action)"])
+            FakeASR.fastText = nil
+            ending.cancel()
+        }
+
         let cancelledFast = Transcriber.Session(whisper: WhisperKit())
         cancelledFast.fastFinisher = AsrManager(); push(fastPCM, to: cancelledFast)
         FakeASR.fastDelay = 100
@@ -1311,7 +1364,7 @@ with tempfile.TemporaryDirectory(prefix="first-words-", dir=ROOT / ".build") as 
     source.write_text(bar_checks + "\n" + finish_checks + "\n" + pause_checks + "\n" + stubs.replace("__PRODUCTION_GATE__", gate) + session + "\n}\n" + recording + insert_stubs + replacement_adapter + "\n" + text_adapter + "\n" + finishing_adapter + "\n" + position_adapter + "\n" + takeback_adapter + "\n" + field_adapter + "\n" + return_adapter + "\n" + typing_chunks + "\n" + remember_adapter + "\n" + undo_adapter + "\n" + click_continue + "\n}\n" + click_adapter + "\n" + tests)
     core = ROOT / "Sources/VoiceCore"
     files = [core / name for name in ["BrowserMedia.swift", "BrowserActionReport.swift", "BrowserPauseOperation.swift", "BrowserResumeOperation.swift", "MediaPauseOwnership.swift", "MediaHold.swift", "MediaEcho.swift", "MediaAudio.swift", "MediaOpening.swift", "MediaGate.swift", "Chunker.swift", "DraftChunker.swift",
-                                    "Silence.swift", "FocusGate.swift", "CheckedTail.swift", "BoxText.swift", "FinishInBox.swift", "Fit.swift", "TalkingWords.swift", "EnterSend.swift", "LongTalk.swift", "BoxMatch.swift", "DictationEnding.swift", "TalkKeyState.swift", "DictationDelivery.swift", "TalkTimingTrace.swift", "TalkCapture.swift", "StartTargetWait.swift", "FastFinish.swift", "EditWait.swift", "SerialEdits.swift", "EditBoundary.swift", "DraftSafety.swift", "OwnWindowClicks.swift", "DraftInput.swift", "Names.swift", "Fillers.swift", "InsertMemory.swift"]]
+                                    "Silence.swift", "FocusGate.swift", "CheckedTail.swift", "EndingTail.swift", "BoxText.swift", "FinishInBox.swift", "Fit.swift", "TalkingWords.swift", "EnterSend.swift", "LongTalk.swift", "BoxMatch.swift", "DictationEnding.swift", "TalkKeyState.swift", "DictationDelivery.swift", "TalkTimingTrace.swift", "TalkCapture.swift", "StartTargetWait.swift", "FastFinish.swift", "EditWait.swift", "SerialEdits.swift", "EditBoundary.swift", "DraftSafety.swift", "OwnWindowClicks.swift", "DraftInput.swift", "Names.swift", "Fillers.swift", "InsertMemory.swift"]]
     subprocess.run(["xcrun", "swiftc", "-O", "-parse-as-library", "-swift-version", "5", str(source),
                     *map(str, files), "-o", str(tmp / "check")], cwd=ROOT, check=True)
     subprocess.run([str(tmp / "check")], cwd=ROOT, check=True, env=os.environ)

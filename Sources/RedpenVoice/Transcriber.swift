@@ -1036,24 +1036,35 @@ final class Transcriber {
                 let speechSeconds = FastFinish.speechSeconds(audio)
                 let useFast = FastFinish.usesFast(enabled: fastFinisher != nil, available: fastFinisher != nil,
                                                    speechSeconds: speechSeconds)
+                var tailCheck = EndingTail(audio, from: min(cut, audio.count))
+                defer { Log.note(tailCheck.logLine) }
                 var tail: String?
-                var finishEngine = 0 // 0 Whisper, 1 Parakeet, 2 already checked Whisper
+                var finishEngine = 0 // 0 Whisper, 1 Parakeet, 2 already checked Whisper, 3 skipped
                 // A checked Whisper tail costs nothing more and keeps the more accurate answer.
                 if let e = early, e.end <= audio.count, !Chunker.hasSpeech(audio, from: e.end, reference: cut) {
                     tail = e.text
                     finishEngine = 2
+                    tailCheck.reuseChecked()
                     Log.note("ending tail: reused=1 outcome=1 mono_ms=\(Log.ms(ProcessInfo.processInfo.systemUptime))")
+                }
+                if tail == nil, tailCheck.action == .skip {
+                    tail = ""
+                    finishEngine = 3
                 }
                 if tail == nil, useFast, let fastFinisher {
                     do {
                         // Same sealed, cleaned PCM and exact checked boundary as Whisper would consume.
                         // Keep every already checked piece. Only the uncommitted tail changes engine.
-                        tail = finalAudio.isEmpty ? "" : try await Transcriber.parakeetText(fastFinisher, finalAudio)
-                        if tail?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true,
+                        let fastText = finalAudio.isEmpty ? "" : try await Transcriber.parakeetText(fastFinisher, finalAudio)
+                        if fastText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                            FastFinish.speechSeconds(finalAudio) > 0 {
-                            tail = nil
                             Log.note("ending fast fallback: reason=2")
-                        } else { finishEngine = 1 }
+                        } else if tailCheck.keepFast(fastText) {
+                            tail = fastText
+                            finishEngine = 1
+                        } else if lock.withLock({ cancelled }) {
+                            throw CancellationError()
+                        }
                     } catch {
                         // Failure cannot discard the remaining speech. Use the ordinary Whisper check once.
                         guard !lock.withLock({ cancelled }) else { throw CancellationError() }
