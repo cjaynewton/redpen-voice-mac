@@ -489,3 +489,8 @@
 - After a checked cut, the release tail uses Chunker's speech threshold relative to the preceding talk. A quiet tail calls neither engine. The final partial frame is included so release does not hide its sound.
 - A lone filler from Parakeet on up to 1.5 seconds of ending audio uses the ordinary Whisper ending with the same audio and prompt. The decision log records the route, duration and counts. The saved history has text only, so live speech accuracy remains unverified.
 - An isolated CPU run of Parakeet v2 on 8,000 zero samples returned raw "Okay." The existing silence cleaner removes that result at a zero peak. The probe shows the model can generate a filler from silence.
+
+## 2026-11-26 [codex] D-2285 review corrections
+
+- Measuring a tail against loud earlier speech skipped the reviewer's soft 0.632 s word after 5 s and 30 s of louder audio. The check now measures the tail alone and skips only below both 0.003 peak and 0.0015 maximum frame RMS. It includes the partial final frame and logs both levels.
+- The filler recheck applies only after a checked cut. A successful empty Whisper result stands. A verifier error keeps Parakeet's candidate unless cancelled. The Session checks use the reviewer's synthesized word and stub engines.

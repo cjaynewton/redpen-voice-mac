@@ -1039,12 +1039,13 @@ final class Transcriber {
                 var tailCheck = EndingTail(audio, from: min(cut, audio.count))
                 defer { Log.note(tailCheck.logLine) }
                 var tail: String?
+                var fastCandidate: String?
                 var finishEngine = 0 // 0 Whisper, 1 Parakeet, 2 already checked Whisper, 3 skipped
                 // A checked Whisper tail costs nothing more and keeps the more accurate answer.
                 if let e = early, e.end <= audio.count, !Chunker.hasSpeech(audio, from: e.end, reference: cut) {
                     tail = e.text
                     finishEngine = 2
-                    tailCheck.reuseChecked()
+                    tailCheck.keep()
                     Log.note("ending tail: reused=1 outcome=1 mono_ms=\(Log.ms(ProcessInfo.processInfo.systemUptime))")
                 }
                 if tail == nil, tailCheck.action == .skip {
@@ -1062,8 +1063,9 @@ final class Transcriber {
                         } else if tailCheck.keepFast(fastText) {
                             tail = fastText
                             finishEngine = 1
-                        } else if lock.withLock({ cancelled }) {
-                            throw CancellationError()
+                        } else {
+                            guard !lock.withLock({ cancelled }) else { throw CancellationError() }
+                            fastCandidate = fastText
                         }
                     } catch {
                         // Failure cannot discard the remaining speech. Use the ordinary Whisper check once.
@@ -1076,10 +1078,18 @@ final class Transcriber {
                     StartTrace.note(.tailReuse, gesture: traceID)
                     do { tail = try await Transcriber.whisperText(whisper, finalAudio, prompt: Transcriber.prompt(hints, carry ? pieces.last : nil), endingOutcome: outcome) }
                     catch {
-                        Log.note("engine: the ending failed, \(pieces.count) pieces kept")
-                        if pieces.isEmpty { throw error }
-                        tail = ""
-                        endingLost = true
+                        if let fastCandidate {
+                            guard !(error is CancellationError), !Task.isCancelled,
+                                  !lock.withLock({ cancelled }) else { throw CancellationError() }
+                            tail = fastCandidate
+                            tailCheck.keep()
+                            finishEngine = 1
+                        } else {
+                            Log.note("engine: the ending failed, \(pieces.count) pieces kept")
+                            if pieces.isEmpty { throw error }
+                            tail = ""
+                            endingLost = true
+                        }
                     }
                 }
                 Log.note("ending finish: engine=\(finishEngine) ms=\(Log.ms(Date().timeIntervalSince(t0))) audio_s=\(String(format: "%.3f", Double(finalAudio.count) / Double(Chunker.rate))) speech_s=\(String(format: "%.3f", speechSeconds))")

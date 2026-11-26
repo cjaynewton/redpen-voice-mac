@@ -908,34 +908,7 @@ check("chunk.fromLastCut", ch.cut(talk + tone(1), from: 6 * 16000) == nil)
 check("quiet.end", Chunker.endsQuiet(tone(2) + hush(0.5), from: 0) && !Chunker.endsQuiet(tone(2), from: 0) && !Chunker.endsQuiet(hush(2), from: 0))
 check("quiet.after", !Chunker.hasSpeech(tone(2) + hush(1), from: 2 * 16000 + 800, reference: 0) && Chunker.hasSpeech(tone(2) + hush(0.5) + tone(1), from: 2 * 16000 + 800, reference: 0))
 
-// Release tails use the checked talk as their loudness reference.
-do {
-    let head = tone(5)
-    let silence = EndingTail(head + [Float](repeating: 0, count: 8_544), from: head.count)
-    check("endingTail.silence", silence.action == .skip)
-    let room = EndingTail(head + tone(0.591).map { $0 * 0.04 }, from: head.count)
-    check("endingTail.roomNoise", room.action == .skip)
-    check("endingTail.emptyAfterCut", EndingTail(head, from: head.count).action == .skip)
-    check("endingTail.wholeDictation", EndingTail(hush(0.5), from: 0).action == .whisper)
-    let word = EndingTail(head + hush(0.1) + tone(0.15).map { $0 * 0.2 }, from: head.count)
-    check("endingTail.quieterWord", word.hasSpeech && word.action == .whisper)
-    let partial = EndingTail(head + tone(0.02), from: head.count)
-    check("endingTail.finalPartialFrame", partial.hasSpeech && partial.action == .whisper)
-    for filler in [" Yeah. ", "YES?", "yEp!", "Okay…", "(OK)", "“ MM ”", "Mm‑hmm.", "UH–HUH!"] {
-        var tail = word
-        check("endingTail.verifyFiller.\(filler)", !tail.keepFast(filler) && tail.action == .whisper)
-    }
-    for phrase in ["Yeah, send it.", "So, yeah.", "Yes. Yeah.", "Yeah, okay."] {
-        var tail = word
-        check("endingTail.keepPhrase.\(phrase)", tail.keepFast(phrase) && tail.action == .keep)
-    }
-    let boundary = head + tone(1.5)
-    var at = EndingTail(boundary, from: head.count)
-    var over = EndingTail(boundary + [0.3], from: head.count)
-    check("endingTail.fillerAtLimit", !at.keepFast("Yeah."))
-    check("endingTail.fillerOverLimit", over.keepFast("Yeah."))
-    check("endingTail.numericLog", silence.logLine == "ending tail check: speech=0 tail_s=0.534 fast_words=0 filler=0 action=skip")
-}
+endingTailChecks(check)
 // How you talk: speech time and the pauses between stretches of speech.
 var tp = TalkProfile()
 tp.add(tone(2) + hush(0.3) + tone(2) + hush(1.0) + tone(1), words: 12)
