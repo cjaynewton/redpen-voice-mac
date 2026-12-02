@@ -266,7 +266,7 @@ struct SettingsView: View {
             row("Open at login") { Toggle("", isOn: $model.openAtLogin).labelsHidden().toggleStyle(.switch).tint(Ink.red) }
             row("Click at start and stop") { Toggle("", isOn: $model.config.sounds).labelsHidden().toggleStyle(.switch).tint(Ink.red) }
             heading("Your history")
-            row("Keep dictations", model.config.historyKeep == "none" ? "Nothing is kept." : model.config.historyKeep == "week" ? "The last week, up to 2,000 dictations." : "The last 2,000 dictations, on this Mac.") {
+            row("Keep dictations", model.config.historyKeep == "none" ? "Nothing is kept." : model.config.historyKeep == "week" ? "The last week, up to 2,000 dictations." : "The last 2,000 here. Older ones are saved in an archive on this Mac.") {
                 Button("History settings…") { model.showHistory() }
             }
             typingRow

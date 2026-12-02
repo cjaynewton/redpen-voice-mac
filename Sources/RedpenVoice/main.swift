@@ -54,7 +54,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let recorder = Recorder()
     private let engine = Transcriber()
     private let hud = HUD()
-    private let history = History(url: Config.historyURL)
+    private let history = History(url: Config.historyURL, onArchiveFailure: {
+        Log.note("history: archive failed, overflow=\($0)")
+    })
     private let wordSuggestions = WordSuggestions(url: Config.suggestionsURL)
     private var suggestionWork: DispatchWorkItem?
     private var firstRun: FirstRunWindow?
@@ -733,8 +735,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let saved = stats.backfillIfNeeded(history.all())
             Log.note("stats: counted \(stats.days.reduce(0) { $0 + $1.dictations }) dictations from the history" + (saved ? "" : ", not saved yet (stats.json couldn't be written)"))
         }
-        history.trim()
-        history.apply(keep: config.historyKeep ?? "all")
+        history.apply(keep: config.historyKeep ?? "all", atLaunch: true)
         if config.historyKeep == "none" { wordSuggestions.clear() }
         refreshMenu()
         Watchdog.start()

@@ -1874,7 +1874,9 @@ do {
 
 // History window (D-825): keep a week, keep nothing, delete one, and the file stays readable only by you.
 do {
-    let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("rv-history-test-\(UUID().uuidString).jsonl")
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rv-history-test-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("history.jsonl")
     let h = History(url: url)
     let now = Date()
     let old = Entry(date: now.addingTimeInterval(-9 * 24 * 3600), raw: "old one", seconds: 2, app: "Notes", inserted: true)
@@ -1892,8 +1894,9 @@ do {
     check("history.private", perms == 0o600, String(perms, radix: 8))
     h.apply(keep: "none", now: now)
     check("history.applyNone", h.all().isEmpty)
-    try? FileManager.default.removeItem(at: url)
 }
+
+try historyArchiveChecks(check)
 
 // Stats (D-837): daily counts in their own file, numbers only; the history's keep choice and deletes never touch them.
 do {
