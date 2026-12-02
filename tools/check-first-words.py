@@ -10,6 +10,7 @@ import os
 import re
 import json
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,7 +35,8 @@ whisper_input = block(transcriber_source, "private static func whisperInput(")
 recording = block((ROOT / "Sources/RedpenVoice/SoundTap.swift").read_text(), "final class Recording:")
 # Passive source contracts for the real AppDelegate/adapter path, alongside runtime audio/state checks below.
 app_source = (ROOT / "Sources/RedpenVoice/main.swift").read_text()
-begin = block(app_source, "private func begin()")
+begin = block(app_source, "private func begin(at")
+attach_mic = block(app_source, "private func attachPressMic(")
 activate = block(app_source, "private func activateStart(")
 media = block(app_source, "private func startMedia(")
 confirmed = block(app_source, "private func whenMediaConfirmed(")
@@ -47,10 +49,10 @@ fallback_target = block(app_source, "private func fallbackStartTarget(")
 prepare = block(app_source, "private func prepareStart(")
 cancel = block(app_source, "private func cancel(")
 mic_tail = block(app_source, "private func finishMicTail(")
-ending = block(app_source, "private func end()")
+ending = block(app_source, "private func end(at")
 wiring_checks = [
-    ("bar on first accepted down before recorder attach", begin.index('hud.show("", level: true)') < begin.index("recorder.begin(")),
-    ("capture attaches before yielding setup", begin.index("recorder.begin(") < begin.index("DispatchQueue.main.async { [weak self] in self?.prepareStart")),
+    ("bar on first accepted down before recorder attach", begin.index('hud.show("", level: true)') < begin.index("attachPressMic(capture)")),
+    ("capture attaches before yielding setup", begin.index("attachPressMic(capture)") < begin.index("DispatchQueue.main.async { [weak self] in self?.prepareStart")),
     ("no target/media discovery or delayed HUD on start path", all(term not in begin for term in ["Insert.focus", "boxPrint", "playingApps()", "SoundTap.loudness", "asyncAfter", "loadNames", "engine.session("])),
     ("HUD orders on initial show", "panel.orderFrontRegardless()" in block(hud_source, "func show(") or ("transition(" in block(hud_source, "func show(") and "panel.orderFrontRegardless()" in block(hud_source, "private func transition("))),
     ("capture promotion needs confirmation and bounded target result", "capture.confirmed, capture.targetDone" in block(app_source, "private func activateIfReady(")),
@@ -65,10 +67,17 @@ wiring_checks = [
     ("input tracking starts on first down and is carried into drafts", "keys.trackDraft(since: capture.beganUptime)" in begin and "input: capture.input" in activate),
     ("late target cannot ignore real typing", "capture.input?.snapshot().typingAt == nil" in block(app_source, "private func startTargetUnchanged(")),
     ("missing start target cannot claim later box for drafts", "if startBox == nil { drafting?.draftsStopped = true; drafting?.checksStopped = true" in activate),
-    ("cold recorder starts on accepted down before attaching capture", begin.index("if !recorder.isRunning") < begin.index("recorder.start(format: format)") < begin.index("recorder.begin(")),
-    ("cold bar flushed before starting hardware", begin.index("hud.flushInitialDisplay()") < begin.index("recorder.start(format: format)")),
+    ("cold recorder attaches capture before starting hardware", attach_mic.index("recorder.begin(") < attach_mic.index("recorder.startForPress(")),
+    ("cold bar flushed before starting hardware", attach_mic.index("hud.flushInitialDisplay()") < attach_mic.index("recorder.startForPress(")),
+    ("physical stop timestamp survives target discovery", all((
+        "apply(action, at: e.timestamp)" in hold_source,
+        "case .end: onUp(timestamp)" in hold_source,
+        "self?.end(at: at)" in app_source,
+        "capture.releasedUptime = capture.releasedUptime ?? releasedUptime" in ending,
+        "end(at: released)" in activate,
+    ))),
     ("activation never starts cold mic late", "recorder.start(" not in activate and "recorder.begin(" not in activate),
-    ("accepted down cancels resume before deferred setup", begin.index("resumeWork?.cancel(); resumeWork = nil") < begin.index("recorder.begin(") and "resumeWork" not in media),
+    ("accepted down cancels resume before deferred setup", begin.index("resumeWork?.cancel(); resumeWork = nil") < begin.index("attachPressMic(capture)") and "resumeWork" not in media),
     ("accepted down invalidates old resume callback", "if pausedMedia { pausedMedia = true }" in begin),
     ("tap cancel permits held media to resume", "resumeMedia()" in cancel and "pendingStart = nil" in cancel),
     ("pending Escape discard also releases media hold", "resumeMedia()" in block(block(app_source, "private func discard()"), "if let capture = pendingStart")),
@@ -89,7 +98,7 @@ resume_adapter = media_adapter[media_adapter.index("static func resume("):media_
 wiring_checks += [
     ("browser pause has separate lifecycle and recording gate", "BrowserPauseOperation" in media_adapter and "needsPause:" in media and "self?.session === s" in media),
     ("old browser completion cannot mutate new hold", media.index("guard self.mediaPause.owns(pauseToken), self.session === s") < media.index("self.pausedHow = how", media.index("guard self.mediaPause.owns(pauseToken), self.session === s"))),
-    ("browser operation stops when recording ends", "browserPause?.stop()" in block(app_source, "private func end()")),
+    ("browser operation stops when recording ends", "browserPause?.stop()" in block(app_source, "private func end(at")),
     ("browser cancellation stops future pauses", "browserPause?.stop(cancelled: true)" in cancel),
     ("accepted down transfers browser marks", "browserPause?.transfer(to: mediaPause.generation)" in begin),
     ("resume waits for in-flight browser answer", "operation.onSettled" in resume_media and "!operation.finished" in resume_media),
@@ -151,7 +160,7 @@ wiring_checks += [
     ("new press preserves finishing session tail", "invalidateTail" not in begin and "clearDraftTailLocked" not in begin),
     ("Escape cancels cache and tasks", "clearDraftTailLocked()" in block(session, "func cancel()") and "session?.cancel()" in block(app_source, "private func discard()")),
     ("ending waits for capture before finish", "recorder.end()" in mic_tail and ending.index("self.finishMicTail(") < ending.index("s.finish()")),
-    ("Enter waits for checked finish and confirmed delivery", block(app_source, "private func end()").index("s.finish()") < block(app_source, "private func end()").index("self.finishEnter(gen: gen, wordsIn: inserted && deliveryVerified && !s.endingLost && !newer && !text.isEmpty, checked: text)")),
+    ("Enter waits for checked finish and confirmed delivery", block(app_source, "private func end(at").index("s.finish()") < block(app_source, "private func end(at").index("self.finishEnter(gen: gen, wordsIn: inserted && deliveryVerified && !s.endingLost && !newer && !text.isEmpty, checked: text)")),
     ("tail work never publishes draft or check", all(term not in block(session, "private func prepareDraftTail(") for term in ["onDraft?", "onCheck?", "pieces.append("])),
     ("tail staging never starts inference or an asynchronous job", all(term not in block(session, "private func prepareDraftTail(") for term in ["whisperText", "Task.detached", "Task {", "gate.acquire"])),
     ("tail staging never seals cleanup", "cleanupSealed = true" not in block(session, "private func prepareDraftTail(")),
@@ -167,16 +176,16 @@ wiring_checks += [
     ("default-on setting passed independently of draft mode", 'config.fasterFinish != false { s.fastFinisher = parakeet }' in transcriber_source),
     ("fast engine loads for default-on finish", 'config.fasterFinish != false { await loadDraftEngine() }' in transcriber_source),
     ("fast finish shares sealed final audio", 'Transcriber.parakeetText(fastFinisher, finalAudio)' in finish_source),
-    ("same names and ums pipeline after either engine", all(term in block(app_source, "private func end()") for term in ['raw = self.names.apply(raw)', 'Fillers.strip(raw)', 's.finish()'])),
+    ("same names and ums pipeline after either engine", all(term in block(app_source, "private func end(at") for term in ['raw = self.names.apply(raw)', 'Fillers.strip(raw)', 's.finish()'])),
     ("draft callbacks serialize edit and bookkeeping", 'self.edits.enqueue { await self.draft(i, t, from: s) }' in app_source and 'self.edits.enqueue { await self.check(r, t, from: s) }' in app_source),
     ("capture stops independently of edit queue", "recorder.end()" in mic_tail and ending.index("self.finishMicTail(") < ending.index("await self.edits.enqueue")),
     ("confirmed edits await off-main reads", 'await EditWait.confirm' in insert_source and 'Task.detached(priority: .userInitiated)' in block(insert_source, 'private static func confirm(')),
     ("edit pacing never sleeps the main thread", 'usleep(' not in insert_source),
     ("deferred correction revokes on send and newer press", all(term in block(app_source, "private func swapEnding(") for term in ['!start.sent', 'self.delivery == d.generation'])),
-    ("suspended final delivery revokes on a sent Enter", 'self.enterRevision == endingEnterRevision' in block(app_source, "private func end()")),
+    ("suspended final delivery revokes on a sent Enter", 'self.enterRevision == endingEnterRevision' in block(app_source, "private func end(at")),
     ("waiting short delivery cannot overlap new recording", 'self.session == nil && self.delivery == gen' in block(app_source, "private func checkWaiting(")),
 ]
-end_source = block(app_source, "private func end()")
+end_source = block(app_source, "private func end(at")
 queued_finish = end_source[end_source.index("await self.edits.enqueue"):]
 enter_tap = (ROOT / "Sources/RedpenVoice/EnterSendTap.swift").read_text()
 wiring_checks += [
@@ -226,6 +235,7 @@ for name, passed in wiring_checks:
     if not passed:
         raise AssertionError(name)
 print(f"{len(wiring_checks)} startup source contracts passed (not screen-pixel or hardware proof)", flush=True)
+subprocess.run([sys.executable, str(ROOT / "tools/check-dead-mic.py")], cwd=ROOT, check=True)
 
 stubs = r'''
 import AVFoundation

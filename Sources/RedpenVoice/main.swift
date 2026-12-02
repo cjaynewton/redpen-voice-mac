@@ -81,6 +81,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Keep live meeting work waiting through insertion too, after the engine's own lease has ended.
     private var liveWordsDictation: LiveWordsPriority.Lease?
     private var startedAt = Date()
+    private var pressedUptime: TimeInterval = 0
     /// The engine the dictation in progress started with, for its day's numbers (D-837).
     private var sessionEngine = "dictation"
     private let mediaPauseMonitor = MediaPauseMonitor()
@@ -687,11 +688,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return false }
             return !self.quitting && !self.busy && self.session == nil && self.writing == 0 && self.testFile == nil
         }
-        keys.onDown = { [weak self] in self?.begin(); return self?.pendingStart != nil || self?.session != nil }
+        keys.onDown = { [weak self] at in self?.begin(at: at); return self?.pendingStart != nil || self?.session != nil }
         keys.onBlocked = { [weak self] in
             self?.hud.blockedHoldNotice()
         }
-        keys.onUp = { [weak self] in self?.end() }
+        keys.onUp = { [weak self] at in self?.end(at: at) }
         keys.onCancel = { [weak self] reason in self?.cancel(reason: reason) }
         keys.onConfirm = { [weak self] in self?.confirmStart() }
         keys.onPendingTap = { [weak self] until in
@@ -819,6 +820,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func watchSetupMic(_ level: @escaping (Float) -> Void) {
+        recorder.watchLevel(level)
+        let format = engine.audioFormat ?? AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)!
+        do { try recorder.ensureWarm(format: format) }
+        catch { Log.note("first run: mic failed \((error as NSError).code)") }
+    }
+
     /// What the first window needs (D-825).
     private func firstRunHost() -> FirstRunHost {
         FirstRunHost(
@@ -826,11 +834,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             micName: { [weak self] in self?.recorder.inputName ?? "" },
             watchLevel: { [weak self] f in
                 guard let self else { return }
-                if self.recorder.inputName.isEmpty {
-                    let fmt = self.engine.audioFormat ?? AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)!
-                    do { try self.recorder.start(format: fmt) } catch { Log.note("first run: mic failed \(error.localizedDescription)") }
-                }
-                self.recorder.watchLevel(f)
+                self.watchSetupMic(f)
             },
             stopLevel: { [weak self] in self?.recorder.watchLevel(nil) },
             setMic: { [weak self] uid in
@@ -1023,7 +1027,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var targetDone = false
         var targetUncertain = false
         var activated = false
-        var endRequested = false
+        var releasedUptime: TimeInterval?
         var activate: (() -> Void)?
         var mediaRecording: SoundTap.Recording?
         init(id: Int, format: AVAudioFormat, stamp: StartTarget.Stamp) {
@@ -1039,7 +1043,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var uncheckedSendDelivery: Int?
     private var slowTargets = 0, cappedTargets = 0
 
-    private func begin() {
+    private func begin(at timestamp: TimeInterval) {
         dismissPasteNotice()
         if pendingStart != nil { cancel(reason: .tapTimeout) }
         if meeting != nil { hud.flash("Meeting notes are on", for: 1.5); return }
@@ -1074,6 +1078,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         press += 1
         deliveries.begin()
         startedAt = capture.began
+        pressedUptime = timestamp
         startBox = nil
         startTargetUncertain = false
         // No target, names file or media discovery before show/attach. A cold mic starts after ordering the bar.
@@ -1082,24 +1087,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hud.style = config.levelLook == "off" ? "pen" : config.levelLook
         hud.micName = recorder.inputName
         hud.show("", level: true)
-        let silent = recorder.silentMilliseconds()
-        if !recorder.isRunning || silent != nil {
-            hud.flushInitialDisplay()
-            if let silent, recorder.isRunning { Log.note("mic: running but silent for \(silent)ms, reopening") }
-            do { try recorder.start(format: format) }
-            catch {
-                Log.note("mic failed: \(error.localizedDescription)"); failStart("No microphone"); return
-            }
-        }
+        guard attachPressMic(capture) else { return }
+        escapePresses = EscapeTwice()
+        hud.flushInitialDisplay()
+        // Return to AppKit so the already-ordered panel can paint before engine/target/media work.
+        DispatchQueue.main.async { [weak self] in self?.prepareStart(capture) }
+    }
+
+    private func attachPressMic(_ capture: PendingStart) -> Bool {
+        let cold = !recorder.isRunning
+        if cold { hud.flushInitialDisplay() }
+        // Attach before opening hardware. A warm stream keeps its pre-roll and any late callback.
         capture.preRoll = Int(recorder.begin(onBuffer: { capture.audio.append($0, frames: Int($0.frameLength)) },
             onLevel: { [weak self] v in DispatchQueue.main.async { self?.hud.level(v) } },
             onFirstLiveBuffer: { frames in StartTrace.note(.firstMicBuffer, gesture: capture.id, count: frames) }))
         micOwner = press
         StartTrace.note(.captureAttached, gesture: capture.id, count: capture.preRoll)
-        escapePresses = EscapeTwice()
-        hud.flushInitialDisplay()
-        // Return to AppKit so the already-ordered panel can paint before engine/target/media work.
-        DispatchQueue.main.async { [weak self] in self?.prepareStart(capture) }
+        if cold {
+            do { try recorder.startForPress(format: capture.format) }
+            catch {
+                Log.note("mic failed: \((error as NSError).code)"); failStart("No microphone"); return false
+            }
+        }
+        let owner = micOwner
+        let format = capture.format
+        DispatchQueue.main.asyncAfter(deadline: .now() + Recorder.bufferGrace) { [weak self] in
+            self?.recoverPressMic(owner: owner, format: format)
+        }
+        return true
+    }
+
+    private func recoverPressMic(owner: Int, format: AVAudioFormat) {
+        guard micOwner == owner, meeting == nil, testFile == nil,
+              pendingStart.map({ $0.confirmed && $0.releasedUptime == nil }) ?? (session != nil) else { return }
+        do { try recorder.recoverPressIfEmpty(format: format) }
+        catch { Log.note("mic: press reopen failed code \((error as NSError).code)") }
     }
 
     private func prepareStart(_ capture: PendingStart) {
@@ -1265,7 +1287,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         capture.activate = nil
         pendingStart = nil
         Log.note("recording from \(recorder.inputName)")
-        if capture.endRequested { end() }
+        if let released = capture.releasedUptime { end(at: released) }
     }
 
     /// Media actions need a confirmed physical hold or hands-free latch, regardless of slow setup callbacks.
@@ -3251,17 +3273,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         })
     }
 
-    private func finishMicTail(owner: Int, seconds: TimeInterval) -> (frames: AVAudioFrameCount, peak: Float)? {
+    private func finishMicTail(owner: Int, seconds: TimeInterval) -> Recorder.Recording? {
         // A newer press can own the mic by the time this release tail finishes.
         guard micOwner == owner else {
             Log.note("audio: a new press started, its recording kept going")
             return nil
         }
         let audio = recorder.end()
-        Log.note("audio: \(audio.frames) frames (\(String(format: "%.1f", Double(audio.frames) / 16000))s), peak \(String(format: "%.3f", audio.peak))")
-        if seconds >= 1, audio.frames == 0, meeting == nil {
-            Log.note("mic: no frames during dictation, reopening on the next press")
-            recorder.stopEngine()
+        Log.note("audio: \(audio.frames) frames (\(String(format: "%.1f", Double(audio.frames) / 16000))s), peak \(String(format: "%.3f", audio.peak)), \(audio.liveFrames) live")
+        if seconds >= 1, audio.liveFrames == 0, meeting == nil {
+            recorder.recoverAfterEmptyRelease()
         } else {
             // A device move noticed during capture waits until its release tail is safely detached.
             remicIfDefaultMoved(reason: "input moved while talking")
@@ -3269,21 +3290,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return audio
     }
 
-    private func showEmptyDictation(seconds: TimeInterval, audio: (frames: AVAudioFrameCount, peak: Float)?) {
-        if let audio, audio.frames == 0, seconds >= 1 {
+    private func showEmptyDictation(seconds: TimeInterval, audio: Recorder.Recording?) {
+        if let audio, audio.liveFrames == 0, seconds >= 1 {
             hud.flash("Mic didn't hear you. Try again.", for: 2.5)
-        } else if let audio, audio.peak == 0 {
+        } else if let audio, audio.frames == 0 {
             hud.hide()
         } else {
-            hud.flash((audio?.peak ?? recorder.peak) < 0.005 ? "No sound from \(recorder.inputName)" : "Didn't catch that", for: 2.5)
+            let inputName = audio?.inputName ?? recorder.inputName
+            hud.flash((audio?.peak ?? recorder.peak) < 0.005 ? "No sound from \(inputName)" : "Didn't catch that", for: 2.5)
         }
     }
 
-    private func end() {
+    private func end(at releasedUptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         Log.note("ending stop handler: mono_ms=\(Log.ms(ProcessInfo.processInfo.systemUptime))")
         StartTrace.note(.stopHandler, gesture: keys.gestureID, capture: keys.captureID)
         if let capture = pendingStart {
-            capture.confirmed = true; capture.endRequested = true
+            capture.confirmed = true
+            capture.releasedUptime = capture.releasedUptime ?? releasedUptime
             deliveries.confirm()
             activateIfReady(capture)
             return
@@ -3295,6 +3318,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         session = nil
         browserPause?.stop()
         let seconds = Date().timeIntervalSince(startedAt)
+        let micSeconds = max(0, releasedUptime - pressedUptime)
         // A long talk (D-1023): its words go in with one paste and a held Enter waits for them.
         let long = LongTalk.isLong(seconds: seconds)
         // Writing, until the words are in (D-972): beside it, all your words go in now when typing had stopped, or
@@ -3328,7 +3352,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // More audio after the key comes up, for a last syllable still in the air: half a second, or a tenth
             // when you had already gone quiet (Whisper), which saves most of that wait on every dictation.
             try? await Task.sleep(for: .milliseconds(s.endedQuiet ? 100 : 500))
-            let audio = self.finishMicTail(owner: owner, seconds: seconds)
+            let audio = self.finishMicTail(owner: owner, seconds: micSeconds)
             var raw = ""
             let f0 = Date()
             do { raw = try await s.finish() } catch { Log.note("finish failed: \(error.localizedDescription)") }
@@ -3444,7 +3468,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     newer = self.delivery != gen || self.enterRevision != endingEnterRevision
                     if (draftHandled && !whole) || kept {}
                     else if text.isEmpty, newer { Log.note("no words, a new press began") }
-                    else if text.isEmpty { self.showEmptyDictation(seconds: seconds, audio: audio) }
+                    else if text.isEmpty { self.showEmptyDictation(seconds: micSeconds, audio: audio) }
                     else if self.firstRun?.isOpen == true, Insert.ownWindowInFront {
                         // Said into the first window: the practice sentence goes straight into it.
                         self.firstRun?.practiced(text); inserted = true; if !newer { self.hud.hide() }
@@ -3575,6 +3599,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         Dictations.record(entry, keep: self.config.historyKeep ?? "all", history: self.history, stats: self.stats, engine: engineName)
                         self.wordSuggestions.observe(text, names: Names(text: Config.loadNames()), enabled: self.config.suggestWords ?? true,
                                                      keep: self.config.historyKeep ?? "all")
+                    }
+                    // Pre-roll can still contain words even when this press got no live samples.
+                    if inserted, !newer, !text.isEmpty, micSeconds >= 1, audio?.liveFrames == 0 {
+                        self.showEmptyDictation(seconds: micSeconds, audio: audio)
                     }
                     // A long talk whose last words didn't come through hasn't every word in (D-1023).
                     self.finishEnter(gen: gen, wordsIn: inserted && deliveryVerified && !s.endingLost && !newer && !text.isEmpty, checked: text)
@@ -4306,7 +4334,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         if meeting != nil { hud.flash("Meeting notes are on"); return }
-        guard let format = engine.audioFormat, !recorder.inputName.isEmpty else { hud.flash("Mic not ready"); return }
+        guard let format = engine.audioFormat, (try? recorder.ensureWarm(format: format)) == true else {
+            hud.flash("Mic not ready"); return
+        }
         let stamp = { let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd-HHmm"; return f.string(from: Date()) }()
         let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop/redpen-voice-test-\(stamp).wav")
         do { testFile = try AVAudioFile(forWriting: url, settings: format.settings, commonFormat: format.commonFormat, interleaved: format.isInterleaved) }
@@ -4333,11 +4363,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func endTestRecording() {
         testStop?.cancel()
         recorder.end()
-        let secs = testFile.map { Int(Double($0.framePosition) / $0.processingFormat.sampleRate) } ?? 0
-        let name = testFile?.url.lastPathComponent ?? ""
+        guard let file = testFile else { return }
         testFile = nil
-        hud.flash("Saved \(secs / 60):\(String(format: "%02d", secs % 60)) to the Desktop", ok: true, for: 3)
-        Log.note("test: saved \(name), \(secs)s")
+        let frames = file.framePosition
+        if frames == 0 {
+            hud.flash("Test recording got no audio. Check the microphone and try again.", for: 3)
+            Log.note("test: 0 frames")
+        } else {
+            let secs = Int(Double(frames) / file.processingFormat.sampleRate)
+            hud.flash("Saved \(secs / 60):\(String(format: "%02d", secs % 60)) to the Desktop", ok: true, for: 3)
+            Log.note("test: saved \(file.url.lastPathComponent), \(secs)s")
+        }
         refreshMenu()
     }
 

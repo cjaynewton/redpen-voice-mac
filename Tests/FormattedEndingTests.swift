@@ -12,7 +12,7 @@ final class FormattedEndingTests: XCTestCase {
     }
 
     func testLiveEndingHoldsFormattedResultBeforeDraftSwapOrSend() throws {
-        let ending = try source(from: "private func end()", until: "// MARK: Menu")
+        let ending = try source(from: "private func end(at", until: "// MARK: Menu")
         XCTAssertTrue(ending.contains("let holdFormattedEnding = (draftHandled || typedLive > 0) && !Self.canRetypeEnding(text)"))
         XCTAssertTrue(ending.contains("if let d = myDrafting, draftHandled, !holdFormattedEnding, !newer {"))
         XCTAssertTrue(ending.contains("if typedLive > 0, !holdFormattedEnding {"))
