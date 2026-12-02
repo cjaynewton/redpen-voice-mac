@@ -6,14 +6,32 @@ import CoreMedia
 /// The last moment of audio sits in a ring, so the syllable said as the key went down is kept. The cost is the
 /// orange mic dot staying lit while the app runs.
 final class Recorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
-    private var session: AVCaptureSession?
+    struct Capture {
+        let session: AVCaptureSession
+        let output: AVCaptureAudioDataOutput
+        let name: String
+        let uid: String
+        let channels: Int
+    }
+
+    // A warm mic normally delivers every few milliseconds. Give a just-started device time to settle.
+    private static let bufferGrace = 0.75
+    private let makeCapture: (AVAudioFormat, String) throws -> Capture
+    private let uptime: () -> TimeInterval
     private let queue = DispatchQueue(label: "redpen.voice.mic")
-    private var target: AVAudioFormat?
-    /// The format buffers are handed over in (the engine's), once the mic has started.
-    var format: AVAudioFormat? { target }
-    /// True while the capture session is really running (the name stays after a stop).
-    var isRunning: Bool { session?.isRunning ?? false }
     private let lock = NSLock()
+    private var capture: Capture?
+    private var target: AVAudioFormat?
+    private var startedAt: TimeInterval?
+    private var lastBufferAt: TimeInterval?
+    private var observers: [NSObjectProtocol] = []
+    /// Called on the main queue before changing the warm mic without a press.
+    var canRetryWarmMic: (() -> Bool)?
+    /// The format buffers are handed over in (the engine's), once the mic has started.
+    var format: AVAudioFormat? { lock.withLock { target } }
+    /// AVFoundation can report running even when the device is delivering no buffers.
+    var isRunning: Bool { lock.withLock { capture?.session }?.isRunning ?? false }
+    var isCapturing: Bool { lock.withLock { live != nil } }
     private var ring: [AVAudioPCMBuffer] = []
     private var ringFrames: AVAudioFrameCount = 0
     private var preRollFrames: AVAudioFrameCount = 0
@@ -23,20 +41,89 @@ final class Recorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     private var watcher: ((Float) -> Void)?
     func watchLevel(_ f: ((Float) -> Void)?) { lock.lock(); watcher = f; lock.unlock() }
     private var level: ((Float) -> Void)?
-    private var firstBuffer = true
     private(set) var inputName = ""
     private(set) var currentUID = ""
     private(set) var pushedFrames: AVAudioFrameCount = 0
     private(set) var peak: Float = 0
     /// Which microphone to read; empty means the system default.
     var deviceUID = ""
-    private var channels = 1
+    init(makeCapture: @escaping (AVAudioFormat, String) throws -> Capture = Recorder.makeDeviceCapture,
+         uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.makeCapture = makeCapture
+        self.uptime = uptime
+    }
+
+    deinit {
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+    }
 
     /// Starts capture on the chosen mic and keeps it running. Safe to call again; it restarts.
-    func start(format: AVAudioFormat, preRoll seconds: Double = 0.6) throws {
+    func start(format: AVAudioFormat, preRoll seconds: Double = 0.6, allowWarmRetry: Bool = true) throws {
         stopEngine()
-        target = format
-        preRollFrames = AVAudioFrameCount(seconds * format.sampleRate)
+        let next = try makeCapture(format, deviceUID)
+        next.output.setSampleBufferDelegate(self, queue: queue)
+        lock.withLock {
+            capture = next
+            target = format
+            preRollFrames = AVAudioFrameCount(seconds * format.sampleRate)
+        }
+        if canRetryWarmMic != nil {
+            observe(next.session, format: format, preRoll: seconds, allowWarmRetry: allowWarmRetry)
+        }
+        next.session.startRunning()
+        // startRunning() can block. Start the grace period once it returns, unless input already arrived.
+        lock.withLock { startedAt = uptime() }
+        inputName = next.name
+        currentUID = next.uid
+        Log.note("mic: warm on \(inputName), \(next.channels) ch -> \(Int(format.sampleRate)) Hz \(format.commonFormat == .pcmFormatFloat32 ? "float" : "int16"), running \(next.session.isRunning)")
+        if canRetryWarmMic != nil, allowWarmRetry {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.bufferGrace) { [weak self, weak session = next.session] in
+                guard let self, let session, self.lock.withLock({ self.capture?.session === session && self.lastBufferAt == nil }) else { return }
+                self.retryWarmMic(format: format, preRoll: seconds, reason: "no first buffer")
+            }
+        }
+    }
+
+    /// Elapsed time without usable audio from this session. Even an all-zero PCM buffer counts.
+    func silentMilliseconds() -> Int? {
+        lock.withLock {
+            guard let last = lastBufferAt ?? startedAt else { return nil }
+            let seconds = uptime() - last
+            return seconds >= Self.bufferGrace ? Log.ms(seconds) : nil
+        }
+    }
+
+    private func observe(_ session: AVCaptureSession, format: AVAudioFormat, preRoll seconds: Double, allowWarmRetry: Bool) {
+        let notifications = NotificationCenter.default
+        // Observe before startRunning. AVFoundation can report failure before that call returns.
+        for name in [AVCaptureSession.runtimeErrorNotification, AVCaptureSession.wasInterruptedNotification] {
+            let observer = notifications.addObserver(forName: name, object: session, queue: nil) { [weak self, weak session] note in
+                let reason: String
+                if let code = (note.userInfo?[AVCaptureSessionErrorKey] as? NSError)?.code {
+                    reason = "capture error code \(code)"
+                } else {
+                    // macOS provides the interruption notification without a public reason key.
+                    reason = name == AVCaptureSession.wasInterruptedNotification ? "capture interrupted" : "capture error"
+                }
+                DispatchQueue.main.async { [weak self, weak session] in
+                    guard let self, let session, self.lock.withLock({ self.capture?.session === session }) else { return }
+                    self.retryWarmMic(format: format, preRoll: seconds, reason: reason, allowRetry: allowWarmRetry)
+                }
+            }
+            observers.append(observer)
+        }
+    }
+
+    private func retryWarmMic(format: AVAudioFormat, preRoll seconds: Double, reason: String, allowRetry: Bool = true) {
+        // The live callback stays attached through the release tail, even after the app clears its dictation session.
+        let retry = allowRetry && !isCapturing && canRetryWarmMic?() == true
+        Log.note("mic: \(reason)\(retry ? ", trying once" : "")")
+        guard retry else { return }
+        do { try start(format: format, preRoll: seconds, allowWarmRetry: false) }
+        catch { Log.note("mic: warm retry failed code \((error as NSError).code)") }
+    }
+
+    static func makeDeviceCapture(format: AVAudioFormat, deviceUID: String) throws -> Capture {
         // An empty choice follows the Mac's own input setting, read fresh from CoreAudio every time.
         let want = deviceUID.isEmpty ? (Mics.defaultInput()?.uid ?? "") : deviceUID
         let device = (want.isEmpty ? nil : AVCaptureDevice(uniqueID: want)) ?? AVCaptureDevice.default(for: .audio)
@@ -51,41 +138,48 @@ final class Recorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
         // interface channels 3 and 4 are a loopback of the Mac's own sound, which put the video into the transcript.
         var deviceChannels = 1
         if let asbd = device.activeFormat.formatDescription.audioStreamBasicDescription { deviceChannels = max(1, Int(asbd.mChannelsPerFrame)) }
-        channels = deviceChannels
         out.audioSettings = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: format.sampleRate, AVNumberOfChannelsKey: deviceChannels,
                              AVLinearPCMBitDepthKey: isFloat ? 32 : 16, AVLinearPCMIsFloatKey: isFloat, AVLinearPCMIsBigEndianKey: false,
                              AVLinearPCMIsNonInterleaved: true]
-        out.setSampleBufferDelegate(self, queue: queue)
         guard s.canAddOutput(out) else { throw NSError(domain: "RedpenVoice", code: 4, userInfo: [NSLocalizedDescriptionKey: "Cannot capture audio"]) }
         s.addOutput(out)
-        firstBuffer = true
-        s.startRunning()
-        session = s
-        inputName = device.localizedName
-        currentUID = device.uniqueID
-        Log.note("mic: warm on \(inputName), \(deviceChannels) ch -> \(Int(format.sampleRate)) Hz \(isFloat ? "float" : "int16"), running \(s.isRunning)")
+        return Capture(session: s, output: out, name: device.localizedName, uid: device.uniqueID, channels: deviceChannels)
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sb: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard let target, let (buf, ch) = Recorder.pcm(sb, format: target, channels: channels) else { return }
-        if firstBuffer { firstBuffer = false; Log.note("mic: first buffer \(buf.frameLength) frames, reading channel \(ch + 1) of \(channels)") }
-        let (onLevel, watching) = lock.withLock { (level, watcher) }
-        if onLevel != nil || watching != nil {
+        let input = lock.withLock { () -> (AVAudioFormat, Int)? in
+            guard let capture, capture.output === output, let target else { return nil }
+            return (target, capture.channels)
+        }
+        guard let (format, channels) = input,
+              let (buf, channel) = Recorder.pcm(sb, format: format, channels: channels) else { return }
+        receive(buf, channel: channel, from: output)
+    }
+
+    func receive(_ buf: AVAudioPCMBuffer, channel: Int = 0, from output: AVCaptureOutput) {
+        let callbacks = lock.withLock { () -> (((Float) -> Void)?, ((Float) -> Void)?)? in
+            guard capture?.output === output, buf.frameLength > 0 else { return nil }
+            if lastBufferAt == nil {
+                Log.note("mic: first buffer \(buf.frameLength) frames, reading channel \(channel + 1) of \(capture?.channels ?? 1)")
+            }
+            lastBufferAt = uptime()
+            if let live {
+                pushedFrames += buf.frameLength
+                peak = max(peak, Recorder.peak(buf))
+                let first = firstLive; firstLive = nil
+                // Serialize with begin's pre-roll replay. The first live buffer must never pass the first tap's audio.
+                first?(Int(buf.frameLength)); live(buf)
+            } else {
+                ring.append(buf); ringFrames += buf.frameLength
+                while ringFrames > preRollFrames, let first = ring.first { ring.removeFirst(); ringFrames -= first.frameLength }
+            }
+            return (level, watcher)
+        }
+        if let (onLevel, watching) = callbacks, onLevel != nil || watching != nil {
             let loudness = Recorder.loudness(buf)
             onLevel?(loudness)
             watching?(loudness)
         }
-        lock.lock()
-        if let live {
-            pushedFrames += buf.frameLength
-            peak = max(peak, Recorder.peak(buf))
-            let first = firstLive; firstLive = nil
-            // Serialize with begin's pre-roll replay. The first live buffer must never pass the first tap's audio.
-            first?(Int(buf.frameLength)); live(buf); lock.unlock(); return
-        }
-        ring.append(buf); ringFrames += buf.frameLength
-        while ringFrames > preRollFrames, let first = ring.first { ring.removeFirst(); ringFrames -= first.frameLength }
-        lock.unlock()
     }
 
     /// The key went down: hand over the pre-roll, then everything live. Returns the pre-roll's length in frames.
@@ -105,14 +199,25 @@ final class Recorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     }
 
     /// The key came up: stop handing audio over. Capture keeps running for next time.
-    func end() {
-        lock.withLock { live = nil; firstLive = nil; level = nil }
+    @discardableResult
+    func end() -> (frames: AVAudioFrameCount, peak: Float) {
+        lock.withLock {
+            live = nil; firstLive = nil; level = nil
+            return (pushedFrames, peak)
+        }
     }
 
     func stopEngine() {
-        session?.stopRunning()
-        session = nil
-        lock.lock(); ring.removeAll(); ringFrames = 0; live = nil; firstLive = nil; level = nil; lock.unlock()
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        observers.removeAll()
+        let old = lock.withLock {
+            let old = capture
+            capture = nil
+            startedAt = nil; lastBufferAt = nil
+            ring.removeAll(); ringFrames = 0; live = nil; firstLive = nil; level = nil
+            return old
+        }
+        old?.session.stopRunning()
     }
 
     /// Copies the louder of the first two captured channels into a PCM buffer of the engine's format.

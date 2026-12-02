@@ -46,6 +46,8 @@ resolve_target = block(app_source, "private func resolveStartTarget(")
 fallback_target = block(app_source, "private func fallbackStartTarget(")
 prepare = block(app_source, "private func prepareStart(")
 cancel = block(app_source, "private func cancel(")
+mic_tail = block(app_source, "private func finishMicTail(")
+ending = block(app_source, "private func end()")
 wiring_checks = [
     ("bar on first accepted down before recorder attach", begin.index('hud.show("", level: true)') < begin.index("recorder.begin(")),
     ("capture attaches before yielding setup", begin.index("recorder.begin(") < begin.index("DispatchQueue.main.async { [weak self] in self?.prepareStart")),
@@ -59,7 +61,7 @@ wiring_checks = [
     ("pending tap disposable on every cancel reason", "onCancel(state.cancelReason)" in hold_source and "cancel(disposableTap: pending?.confirmed == false || reason != .otherKey)" in cancel),
     ("old ending waits for entire pending tap window", "onPendingTap(until)" in hold_source and "keys.onPendingTap =" in app_source and "deliveries.deferTap(until:" in app_source and "deliveries.confirm()" in block(app_source, "private func confirmStart()")),
     ("recorder serializes pre-roll before live buffer", block(recorder_source, "func begin(").index("for b in pre { onBuffer(b) }") < block(recorder_source, "func begin(").index("lock.unlock()")),
-    ("default mic moves after the release tail, never during pending capture", "pendingStart == nil" in block(app_source, "private func remicIfDefaultMoved(") and 'remicIfDefaultMoved(reason: "input moved while talking")' in block(app_source, "private func end()")),
+    ("default mic moves after the release tail, never during pending capture", "pendingStart == nil" in block(app_source, "private func remicIfDefaultMoved(") and 'remicIfDefaultMoved(reason: "input moved while talking")' in mic_tail and "self.finishMicTail(" in ending),
     ("input tracking starts on first down and is carried into drafts", "keys.trackDraft(since: capture.beganUptime)" in begin and "input: capture.input" in activate),
     ("late target cannot ignore real typing", "capture.input?.snapshot().typingAt == nil" in block(app_source, "private func startTargetUnchanged(")),
     ("missing start target cannot claim later box for drafts", "if startBox == nil { drafting?.draftsStopped = true; drafting?.checksStopped = true" in activate),
@@ -148,7 +150,7 @@ wiring_checks += [
     ("prefix adapter never retries uncertain edit", replace_source.count("backspace(") == 1 and replace_source.count("type(edit.replacement,") == 1),
     ("new press preserves finishing session tail", "invalidateTail" not in begin and "clearDraftTailLocked" not in begin),
     ("Escape cancels cache and tasks", "clearDraftTailLocked()" in block(session, "func cancel()") and "session?.cancel()" in block(app_source, "private func discard()")),
-    ("ending waits for capture before finish", block(app_source, "private func end()").index("self.recorder.end()") < block(app_source, "private func end()").index("s.finish()")),
+    ("ending waits for capture before finish", "recorder.end()" in mic_tail and ending.index("self.finishMicTail(") < ending.index("s.finish()")),
     ("Enter waits for checked finish and confirmed delivery", block(app_source, "private func end()").index("s.finish()") < block(app_source, "private func end()").index("self.finishEnter(gen: gen, wordsIn: inserted && deliveryVerified && !s.endingLost && !newer && !text.isEmpty, checked: text)")),
     ("tail work never publishes draft or check", all(term not in block(session, "private func prepareDraftTail(") for term in ["onDraft?", "onCheck?", "pieces.append("])),
     ("tail staging never starts inference or an asynchronous job", all(term not in block(session, "private func prepareDraftTail(") for term in ["whisperText", "Task.detached", "Task {", "gate.acquire"])),
@@ -167,7 +169,7 @@ wiring_checks += [
     ("fast finish shares sealed final audio", 'Transcriber.parakeetText(fastFinisher, finalAudio)' in finish_source),
     ("same names and ums pipeline after either engine", all(term in block(app_source, "private func end()") for term in ['raw = self.names.apply(raw)', 'Fillers.strip(raw)', 's.finish()'])),
     ("draft callbacks serialize edit and bookkeeping", 'self.edits.enqueue { await self.draft(i, t, from: s) }' in app_source and 'self.edits.enqueue { await self.check(r, t, from: s) }' in app_source),
-    ("capture stops independently of edit queue", block(app_source, "private func end()").index('self.recorder.end()') < block(app_source, "private func end()").index('await self.edits.enqueue')),
+    ("capture stops independently of edit queue", "recorder.end()" in mic_tail and ending.index("self.finishMicTail(") < ending.index("await self.edits.enqueue")),
     ("confirmed edits await off-main reads", 'await EditWait.confirm' in insert_source and 'Task.detached(priority: .userInitiated)' in block(insert_source, 'private static func confirm(')),
     ("edit pacing never sleeps the main thread", 'usleep(' not in insert_source),
     ("deferred correction revokes on send and newer press", all(term in block(app_source, "private func swapEnding(") for term in ['!start.sent', 'self.delivery == d.generation'])),
