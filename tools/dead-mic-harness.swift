@@ -1,4 +1,6 @@
 import AVFoundation
+import CoreMedia
+import CoreGraphics
 import Darwin
 
 struct CheckFailure: Error, CustomStringConvertible {
@@ -45,17 +47,27 @@ final class PendingStart {
 }
 
 enum StartTrace {
-    enum Event { case firstMicBuffer, captureAttached, stopHandler }
+    enum Event { case firstMicBuffer, captureAttached, stopHandler, stopEvent }
     private static let lock = NSLock()
     private static var milestones: [Event] = []
-    static func note(_ event: Event, gesture: Int, capture: Int = 0, count: Int = 0) {
+    static func note(_ event: Event, gesture: Int, capture: Int = 0, count: Int = 0, eventAt: Double = 0, value: Int = 0) {
         lock.withLock { milestones.append(event) }
     }
     static var events: [Event] { lock.withLock { milestones } }
     static func reset() { lock.withLock { milestones.removeAll() } }
 }
 
-struct TestKeys { let gestureID = 1, captureID = 1 }
+struct TestKeys {
+    let gestureID = 1, captureID = 1
+    func stopFromEnter() {}
+}
+struct TestConfig { let enterSends: Bool? = true }
+enum Insert {
+    enum Field { case text, notText }
+    static let ownWindowInFront = false
+    static func focus() -> (kind: Field, checked: Bool) { (.text, true) }
+    static func returnField() -> Bool { true }
+}
 struct TestDeliveries { func confirm() {} }
 struct TestBrowserPause { func stop() {} }
 struct TestEngine { var audioFormat: AVAudioFormat? = format }
@@ -69,6 +81,7 @@ final class TestHUD {
     func level(_ value: Float) {}
     func flash(_ message: String, ok: Bool = false, for duration: Double = 1.2) { flashes.append(message) }
     func hide() {}
+    func writing(_ text: String) {}
 }
 
 let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)!
@@ -79,7 +92,7 @@ final class Fixture {
     private(set) var captures: [Recorder.Capture] = []
     var now = 10.0
     var finishStart: ((Int) -> Void)?
-    lazy var app = AppPath { [unowned self] in
+    lazy var app = AppPath(now: { [unowned self] in now }) { [unowned self] in
         Recorder(makeCapture: { [unowned self] _, uid in
             let session = FakeSession()
             let index = captures.count
@@ -94,12 +107,12 @@ final class Fixture {
     var count: Int { captures.count }
 
     func start() throws { try recorder.start(format: format) }
-    func sample(_ level: Float = 0, from index: Int? = nil) {
+    func sample(_ level: Float = 0, from index: Int? = nil, capturedAt: TimeInterval? = nil) {
         guard !captures.isEmpty else { return }
         let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 179)!
         buffer.frameLength = 179
         for sample in 0..<179 { buffer.floatChannelData![0][sample] = level }
-        recorder.receive(buffer, from: captures[index ?? (count - 1)].output)
+        recorder.receive(buffer, from: captures[index ?? (count - 1)].output, capturedAt: capturedAt ?? now)
     }
     func error(from index: Int, name: Notification.Name = AVCaptureSession.runtimeErrorNotification) {
         let error = NSError(domain: AVFoundationErrorDomain, code: -11800,
@@ -244,9 +257,9 @@ func runtime() throws {
     turns()
     try check(f.count == 2, "old or unproductive replacement error started another automatic attempt")
     let talk = f.app.down(format: format)
+    f.sample(0.5)
     turns(Recorder.bufferGrace + 0.08)
     try check(f.count == 3, "new press could not recover after the automatic budget was spent")
-    f.sample(0.5)
     try check(talk.audio.markers == [0.5], "next press lost the replacement frames")
     print("two original errors plus a replacement error caused one automatic retry; next press reopened")
 }
@@ -261,7 +274,7 @@ func runtimeRearmed() throws {
     _ = f.app.down(format: format)
     f.sample(0.25)
     _ = f.app.finish(owner: 1, seconds: 2)
-    for _ in 0..<100 { f.now += 0.01; f.sample() }
+    for _ in 0..<100 { f.now += 0.101; f.sample() }
     f.error(from: 1)
     turns()
     try check(f.count == 3, "distinct idle error after healthy audio did not earn another retry")
@@ -325,10 +338,10 @@ func emptyRelease(short: Bool, preRoll: Bool = false) throws {
     let audio = f.app.finish(owner: 1, seconds: seconds)
     f.app.showEmptyDictation(seconds: seconds, audio: audio)
     try check(audio?.liveFrames == 0 && audio?.frames == (preRoll ? 9_487 : 0), "fixture did not isolate pre-roll from live frames")
-    try check(f.app.hud.flashes == (short ? [] : [noAudio]), short ? "0.99 s tap warned" : "one-second empty press did not warn")
+    try check(f.app.hud.flashes == (short ? [quietAudio] : [noAudio]), short ? "0.99 s short press lacked the quiet-input message" : "one-second empty press did not warn")
     let opens = short ? 1 : 2
     try check(f.count == opens && f.recorder.isRunning && f.captures[0].session.isRunning == short,
-              short ? "0.99 s tap restarted" : "empty release failed to retire the old stream and warm a replacement")
+              short ? "0.99 s short press restarted" : "empty release failed to retire the old stream and warm a replacement")
     if !short {
         turns(1.4)
         try check(f.count == 2, "empty release recovery looped")
@@ -340,7 +353,7 @@ func emptyRelease(short: Bool, preRoll: Bool = false) throws {
         f.sample(0.5)
         try check(f.count == 3 && f.recorder.isRunning, "next press did not open the stopped mic")
     }
-    print("\(seconds) s, pre-roll \(talk.preRoll), zero live frames; \(short ? "no restart or notice" : "warned and warmed once, then stopped if still empty")")
+    print("\(seconds) s, pre-roll \(talk.preRoll), zero live frames; \(short ? "no restart, quiet-input message" : "warned and warmed once, then stopped if still empty")")
 }
 
 func releaseDuringMeeting() throws {
@@ -361,9 +374,9 @@ func delayedActivation() throws {
     try check(talk.releasedUptime == 10.454 && f.app.measuredRelease == nil, "release was not saved while looking for target")
     f.app.startedAt = Date().addingTimeInterval(-1.258)
     f.app.activate(talk)
-    try check(abs((f.app.measuredRelease ?? 0) - 0.454) < 0.001 && f.count == 1 && f.app.hud.flashes.isEmpty,
+    try check(abs((f.app.measuredRelease ?? 0) - 0.454) < 0.001 && f.count == 1 && f.app.hud.flashes == [quietAudio],
               "454 ms physical hold was treated as a long empty dictation after target discovery")
-    print("454 ms physical hold with 1,258 ms activation produced no warning or restart")
+    print("454 ms physical hold with 1,258 ms activation got the quiet-input message and no restart")
 }
 
 func releasedPressDoesNotReopen() throws {
@@ -420,6 +433,122 @@ func testRecording(addFrames: Bool) throws {
                   "test recording showed incorrect status for \(saved) frames")
     }
     print("test recording reopened stopped and silent inputs, then reported \(addFrames ? "179 saved frames" : "no audio for 0 frames")")
+}
+
+func lateOldAudio() throws {
+    let f = Fixture()
+    try f.start()
+    f.sample(0.125)
+    let old = f.now
+    f.now += 0.765
+    let talk = f.app.down(format: format)
+    StartTrace.reset()
+    turns(0.055)
+    f.sample(0.25, capturedAt: old)
+    try check(talk.audio.markers == [0.125, 0.25], "late old opening was dropped or reordered")
+    try check(StartTrace.events.isEmpty, "late old opening fired the first-live trace")
+    turns(Recorder.bufferGrace)
+    try check(f.count == 2, "late old opening prevented press recovery")
+    let audio = f.app.finish(owner: 1, seconds: 2)
+    f.app.showEmptyDictation(seconds: 2, audio: audio)
+    try check(audio?.frames == 358 && audio?.liveFrames == 0 && f.app.hud.flashes == [noAudio],
+              "old opening was counted as new speech or muted the warning")
+    print("old capture delivered 55 ms after press: 358 opening frames kept, zero live, one handover and the empty notice")
+}
+
+func straddlingBuffer() throws {
+    let f = Fixture()
+    try f.start()
+    // Exactly 80 frames predate the press, and the callback arrives after it.
+    let captureTime = f.now
+    f.now += 79.5 / format.sampleRate
+    let talk = f.app.down(format: format)
+    f.sample(0.25, capturedAt: captureTime)
+    let audio = f.app.finish(owner: 1, seconds: 2)
+    try check(talk.audio.count == 179 && audio?.liveFrames == 99 && f.count == 1,
+              "buffer across the press lost opening samples or miscounted live frames")
+    print("one 179-frame packet straddled the press: all kept, 99 counted live")
+}
+
+func delayedEnter() throws {
+    let f = Fixture()
+    try f.start()
+    let down = ProcessInfo.processInfo.systemUptime
+    let pending = f.app.down(format: format, at: down, targetReady: false)
+    f.app.enterTap.arm()
+    let e = CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: true)!
+    e.flags = []
+    e.setIntegerValueField(.eventSourceUnixProcessID, value: 0)
+    e.timestamp = UInt64((down + 0.454) * 1e9)
+    Thread.sleep(forTimeInterval: 0.454)
+    try check(f.app.enterTap.receive(.keyDown, e), "in-memory Return did not enter the held-key path")
+    Thread.sleep(forTimeInterval: 0.8)
+    turns(0.01)
+    f.app.activate(pending)
+    let measured = f.app.measuredRelease ?? -1
+    try check(abs(measured - 0.454) < 0.001 && f.count == 1 && f.app.hud.flashes == [quietAudio],
+              "delayed Enter measured \(Log.ms(measured)) ms, opened \(f.count) sessions, or displayed the wrong notice")
+    print("in-memory Return at 454 ms, handler delayed 800 ms: measured 454 ms, one open, quiet-input notice")
+}
+
+func automaticRetryBurst() throws {
+    for buffersPerOpen in [0, 1] {
+        let f = Fixture()
+        f.finishStart = { index in
+            if buffersPerOpen == 1 { f.sample(0.25, from: index) }
+            if index < 12 { f.error(from: index) }
+        }
+        let began = ProcessInfo.processInfo.systemUptime
+        try f.start()
+        turns(0.1)
+        try check(f.count == 2 && !f.recorder.isRunning,
+                  "\(buffersPerOpen) buffers per open, 12-error cap: \(f.count) opens, running=\(f.recorder.isRunning)")
+        print("-11800 burst, \(buffersPerOpen) buffers per start: stopped after 2 opens in \(Log.ms(ProcessInfo.processInfo.systemUptime - began)) ms")
+    }
+}
+
+func pressOpenLimit() throws {
+    let f = Fixture()
+    let before = f.now - 0.1
+    f.finishStart = { index in
+        if index == 1 { f.sample(0.25, from: index, capturedAt: before) }
+    }
+    _ = f.app.down(format: format)
+    turns(Recorder.bufferGrace + 0.08)
+    try check(f.count == 2, "cold press did not get its one replacement")
+    let audio = f.app.finish(owner: 1, seconds: 2)
+    try check(audio?.liveFrames == 0 && audio?.frames == 179 && f.count == 2 && !f.recorder.isRunning,
+              "empty release opened a third session for the same press")
+    print("cold open plus handover exhausts the press even when the replacement emitted old audio")
+}
+
+func preRollOnlyTestFile() throws {
+    let f = Fixture()
+    try f.start()
+    for _ in 0..<100 { f.sample(0.25) }
+    f.now += 0.1
+    f.app.toggleTestRecording()
+    guard let url = f.app.testFile?.url else { throw CheckFailure(description: "test recording did not open") }
+    turns(2)
+    f.app.endTestRecording()
+    turns()
+    let frames = try AVAudioFile(forReading: url).length
+    try check(frames == 9487 && f.app.hud.flashes.last == "Test recording got no audio. Check the microphone and try again.",
+              "pre-roll-only test wrote \(frames) frames and showed \(f.app.hud.flashes.last ?? "no result")")
+    print("two-second test kept 9,487 pre-roll WAV frames and reported no new audio")
+}
+
+func shortSilence() throws {
+    for (seconds, expected) in [(0.39, []), (0.7, [quietAudio])] {
+        let f = Fixture()
+        try f.start()
+        _ = f.app.down(format: format)
+        let audio = f.app.finish(owner: 1, seconds: seconds)
+        f.app.showEmptyDictation(seconds: seconds, audio: audio)
+        try check(f.count == 1 && audio?.frames == 0 && f.app.hud.flashes == expected,
+                  "\(seconds) s empty press showed \(f.app.hud.flashes)")
+    }
+    print("0.7 s empty press named the mic; a sub-0.4 s tap made no notice")
 }
 
 final class CallbackCount {
@@ -494,6 +623,68 @@ func realDead(_ device: Mics.Device) throws {
     print("\(device.name): confirmed running with zero callbacks; one replacement, pre_roll=\(talk.preRoll), live_frames=\(audio.liveFrames), first-live trace=1")
 }
 
+private final class LatePacketGate: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private let recorder: Recorder
+    private var seen = 0
+    private var packet: (AVCaptureOutput, CMSampleBuffer, AVCaptureConnection)?
+    init(_ recorder: Recorder) { self.recorder = recorder }
+    var saved: (AVCaptureOutput, CMSampleBuffer, AVCaptureConnection)? { lock.withLock { packet } }
+
+    func captureOutput(_ out: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
+        let count = lock.withLock {
+            seen += 1
+            if seen == 31 { packet = (out, sample, connection) }
+            return seen
+        }
+        if count <= 30 { recorder.captureOutput(out, didOutput: sample, from: connection) }
+    }
+}
+
+func realLatePacket(_ device: Mics.Device) throws {
+    let input = LiveInput(uid: device.uid)
+    defer { input.recorder.stopEngine() }
+    try input.recorder.start(format: format)
+    let gate = LatePacketGate(input.recorder)
+    input.captures[0].output.setSampleBufferDelegate(gate, queue: DispatchQueue(label: "redpen.test.late-packet"))
+    try waitForCallbacks(gate.saved != nil)
+    guard let (out, sample, connection) = gate.saved else { throw CheckFailure(description: "missing held sample") }
+    let originalClock = input.captures[0].session.synchronizationClock
+    let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+    let recorded = originalClock.map { CMSyncConvertTime(pts, from: $0, to: CMClockGetHostTimeClock()) } ?? pts
+    turns(0.765)
+    StartTrace.reset()
+    let pressed = ProcessInfo.processInfo.systemUptime
+    let talk = input.app.down(format: format, at: pressed)
+    turns(0.055)
+    input.recorder.captureOutput(out, didOutput: sample, from: connection)
+    let oldFrames = Int(CMSampleBufferGetNumSamples(sample))
+    try check(Log.ms(pressed - recorded.seconds) > 700 && talk.audio.count == talk.preRoll + oldFrames &&
+              StartTrace.events == [.captureAttached], "real pre-press packet was dropped or treated as live")
+    turns(1.95)
+    guard let audio = input.app.finish(owner: 1, seconds: 2) else { throw CheckFailure(description: "lost press ownership") }
+    try check(input.captures.map(\.uid) == [device.uid, device.uid] &&
+              Int(audio.frames - audio.liveFrames) == talk.preRoll + oldFrames && audio.liveFrames > 0,
+              "late pre-press packet prevented recovery or counted toward replacement live frames")
+    print("\(device.name): packet captured \(Log.ms(pressed - recorded.seconds)) ms before press, delivered after +55 ms, kept \(oldFrames) old frames, one handover, \(audio.liveFrames) replacement live frames")
+}
+
+func realShortSilence(_ device: Mics.Device) throws {
+    let input = LiveInput(uid: device.uid)
+    defer { input.recorder.stopEngine() }
+    // Open the named device with its callback disconnected before a sample can fill pre-roll.
+    try input.recorder.start(format: format, preRoll: 0)
+    input.captures[0].output.setSampleBufferDelegate(nil, queue: nil)
+    turns(0.06)
+    _ = input.app.down(format: format)
+    turns(0.7)
+    let audio = input.app.finish(owner: 1, seconds: 0.7)
+    input.app.showEmptyDictation(seconds: 0.7, audio: audio)
+    try check(audio?.frames == 0 && input.captures.count == 1 &&
+              input.app.hud.flashes == ["No sound from \(device.name)"], "short silent physical press lacked its mic notice")
+    print("\(device.name): 0.7 s, zero frames, one open, No sound notice")
+}
+
 func live() throws {
     let permission = AVCaptureDevice.authorizationStatus(for: .audio)
     try check(permission == .authorized, "harness lacks existing microphone permission")
@@ -508,6 +699,8 @@ func live() throws {
         for stall in [0.5, 0.82, 1.2] { try realDelay(device, stall: stall, pressAfter: 0.01) }
         try realDelay(device, stall: 0.82, pressAfter: 0.765)
         try realDead(device)
+        try realLatePacket(device)
+        try realShortSilence(device)
     }
     try check(Mics.defaultInput()?.uid == originalDefault, "default input changed during harness")
     print("default input UID matched before and after")
@@ -542,6 +735,13 @@ enum Checks {
             ("setup-meter", setupMeter),
             ("test-recording", { try testRecording(addFrames: true) }),
             ("test-empty-notice", { try testRecording(addFrames: false) }),
+            ("late-old-audio", lateOldAudio),
+            ("straddling-buffer", straddlingBuffer),
+            ("delayed-enter", delayedEnter),
+            ("automatic-retry-burst", automaticRetryBurst),
+            ("press-open-limit", pressOpenLimit),
+            ("pre-roll-only-test", preRollOnlyTestFile),
+            ("short-silence", shortSilence),
         ]
         do {
             if mode == "live" { try live(); return }

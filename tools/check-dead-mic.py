@@ -19,6 +19,27 @@ def between(text, start, stop):
     return text[begin:text.index(stop, begin)]
 
 
+def extract_enter_tap(source):
+    # Compile the real event decision, with no code that can install a tap or post an event.
+    fields = between(source, "    private let lock", "    /// A held press went out")
+    receive = between(source, "    private func receive(", "    /// Posts the held key")
+    return f"""
+import AppKit
+
+final class TestEnterTap {{
+{fields}
+    func arm() {{ rules.arm(now: Self.now, for: EnterSend.armLength) }}
+    func waitingID() -> Int? {{ lock.withLock {{ rules.waitingID }} }}
+    private static var now: Double {{ ProcessInfo.processInfo.systemUptime }}
+    func waitLonger(_ id: Int) {{ preconditionFailure("Unexpected long Enter in mic harness") }}
+    func release(_ id: Int, why: String) {{ preconditionFailure("Event posting is disabled in this harness") }}
+    private func drop(_ id: Int, why: String, take: (inout EnterSend) -> Bool) {{
+        _ = lock.withLock {{ take(&rules) }}
+    }}
+{receive.replace("private func receive(", "func receive(")}
+}}
+"""
+
 def extract_app(source):
     recorder = between(source, "    private lazy var recorder:", "    }()") + "    }()"
     recorder = recorder.replace("private lazy var", "lazy var").replace("Recorder()", "makeRecorder()")
@@ -26,6 +47,9 @@ def extract_app(source):
     tail = between(source, "    private func finishMicTail", "    private func end(at")
     stop = between(source, "    private func end(at", "        // A long talk")
     activate_stop = between(source, "        if let released = capture.releasedUptime", "\n    }")
+    enter_wiring = between(source, "        enterTap.onHold =", "\n").strip()
+    enter_wiring = enter_wiring.replace("MainActor.assumeIsolated { self?", "do { self?")
+    enter = between(source, "    private func enterHeld(", "    /// The dictation's ending is done")
     meter = between(source, "    private func watchSetupMic", "    /// What the first window needs")
     test_file = between(source, "    @objc private func toggleTestRecording", "    @objc private func editNames")
     test_file = test_file.replace("@objc ", "").replace(
@@ -38,10 +62,17 @@ import AVFoundation
 
 final class AppPath {{
     let makeRecorder: () -> Recorder
+    let now: () -> TimeInterval
     let testDirectory: URL
     let engine = TestEngine()
     let hud = TestHUD()
     let keys = TestKeys()
+    let enterTap = TestEnterTap()
+    let config = TestConfig()
+    let delivery = 1
+    let lastEndingGen = 1
+    let lastEndingLong = (long: false, seconds: 0.0)
+    var enterWait: (id: Int, gen: Int, field: Bool)?
     let deliveries = TestDeliveries()
     var session: Bool?
     var pendingStart: PendingStart?
@@ -60,18 +91,21 @@ final class AppPath {{
     var moves = 0
     var measuredRelease: TimeInterval?
 
-    init(_ makeRecorder: @escaping () -> Recorder) {{
+    init(now: @escaping () -> TimeInterval = {{ ProcessInfo.processInfo.systemUptime }},
+         _ makeRecorder: @escaping () -> Recorder) {{
         self.makeRecorder = makeRecorder
+        self.now = now
         testDirectory = URL(fileURLWithPath: ProcessInfo.processInfo.environment["REDPEN_VOICE_DIR"]!)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try! FileManager.default.createDirectory(at: testDirectory, withIntermediateDirectories: true)
+        {enter_wiring}
     }}
 
 {recorder}
 
-    func down(format: AVAudioFormat, at timestamp: TimeInterval = 0, targetReady: Bool = true) -> PendingStart {{
+    func down(format: AVAudioFormat, at timestamp: TimeInterval? = nil, targetReady: Bool = true) -> PendingStart {{
         press += 1
-        pressedUptime = timestamp
+        pressedUptime = timestamp ?? now()
         startedAt = Date()
         let capture = PendingStart(format: format)
         pendingStart = capture
@@ -107,6 +141,7 @@ final class AppPath {{
     }}
 {meter}
 {test_file}
+{enter}
 }}
 """.replace("    private func ", "    func ")
 
@@ -122,11 +157,16 @@ def main():
         scratch = Path(directory)
         app = scratch / "AppPath.swift"
         app.write_text(extract_app((source / "main.swift").read_text()))
+        enter = scratch / "TestEnterTap.swift"
+        enter.write_text(extract_enter_tap((source / "EnterSendTap.swift").read_text()))
         binary = scratch / "dead-mic"
         env = dict(os.environ, REDPEN_VOICE_DIR=str(scratch), REDPEN_VOICE_TEST_LOG=str(scratch / "voice.log"))
         subprocess.run([
             "xcrun", "swiftc", "-swift-version", "5", "-o", str(binary),
-            str(source / "Recorder.swift"), str(source / "Mics.swift"), str(source / "Log.swift"), str(app),
+            str(source / "Recorder.swift"), str(source / "Mics.swift"), str(source / "Log.swift"), str(app), str(enter),
+            *[str(ROOT / "Sources/VoiceCore" / file) for file in
+              ("EnterSend.swift", "VoiceEvents.swift", "LongTalk.swift", "TalkKeyState.swift", "DictationDelivery.swift",
+               "Fit.swift", "BoxText.swift", "FinishInBox.swift")],
             str(ROOT / "tools/dead-mic-harness.swift"),
         ], check=True, env=env)
         return subprocess.run([str(binary), "live" if args.live else args.only or "green"], env=env).returncode

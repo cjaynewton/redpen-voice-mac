@@ -19,7 +19,7 @@ final class EnterSendTap: @unchecked Sendable {
     /// A held Enter kept down: its press to its newest repeat, so the repeats never push the press out of the list.
     private var repeatSpan: (start: Double, end: Double)?
     /// A new held press (main thread): stop the dictation, or say it goes out when the words are in.
-    var onHold: (Int) -> Void = { _ in }
+    var onHold: (Int, TimeInterval) -> Void = { _, _ in }
     /// A held press went out (main thread), with why.
     var onSent: (Int, String) -> Void = { _, _ in }
     /// A long talk's held press was dropped, never sent (main thread), with why.
@@ -154,7 +154,7 @@ final class EnterSendTap: @unchecked Sendable {
             DispatchQueue.main.async {
                 Log.note("ending Enter event: event_ms=\(Log.ms(eventAt)) tap_ms=\(Log.ms(tapAt)) handler_ms=\(Log.ms(ProcessInfo.processInfo.systemUptime))")
                 StartTrace.note(.stopEvent, gesture: 0, capture: 0, eventAt: eventAt, value: 2)
-                self.onHold(id)
+                self.onHold(id, eventAt)
             }
             // The cap, on the main thread so it waits for any typing Voice is doing; the backstop if that thread stalls.
             DispatchQueue.main.asyncAfter(deadline: .now() + EnterSend.cap) { [self] in

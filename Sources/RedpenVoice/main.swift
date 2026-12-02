@@ -707,7 +707,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         enterTap.setTalkKeys(keys.keys.map(\.code))
         keys.start()
         // After the key watchers, so this tap sees Enter first and the others never see a held one.
-        enterTap.onHold = { [weak self] id in MainActor.assumeIsolated { self?.enterHeld(id) } }
+        enterTap.onHold = { [weak self] id, at in MainActor.assumeIsolated { self?.enterHeld(id, at: at) } }
         enterTap.onSent = { [weak self] id, why in MainActor.assumeIsolated { self?.enterSent(id, why: why) } }
         enterTap.onDropped = { [weak self] id, why in MainActor.assumeIsolated { self?.enterDropped(id, why: why) } }
         enterTap.start()
@@ -1098,7 +1098,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let cold = !recorder.isRunning
         if cold { hud.flushInitialDisplay() }
         // Attach before opening hardware. A warm stream keeps its pre-roll and any late callback.
-        capture.preRoll = Int(recorder.begin(onBuffer: { capture.audio.append($0, frames: Int($0.frameLength)) },
+        capture.preRoll = Int(recorder.begin(at: pressedUptime, onBuffer: { capture.audio.append($0, frames: Int($0.frameLength)) },
             onLevel: { [weak self] v in DispatchQueue.main.async { self?.hud.level(v) } },
             onFirstLiveBuffer: { frames in StartTrace.note(.firstMicBuffer, gesture: capture.id, count: frames) }))
         micOwner = press
@@ -1632,7 +1632,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// A plain Enter was held (D-1008). In a text box while you talk: the dictation stops and Enter goes out once its
     /// words are in. While the words are still on their way (you stopped with Fn): Enter waits for them. Anywhere
     /// else (a page, a control, Voice's own window): it goes straight on.
-    private func enterHeld(_ id: Int) {
+    private func enterHeld(_ id: Int, at eventAt: TimeInterval) {
         guard enterTap.waitingID() == id, enterWait?.id != id else { return }
         let textBox = !Insert.ownWindowInFront && Insert.focus().kind != .notText
         guard config.enterSends ?? true, meeting == nil, textBox else {
@@ -1645,7 +1645,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if long { enterTap.waitLonger(id) }
             Log.note("enter: stops the dictation, sends when the words are in\(long ? " (long talk, waits up to a minute)" : "")")
             keys.stopFromEnter()
-            end()
+            end(at: eventAt)
             hud.writing(long ? LongTalk.sendingNote(seconds: seconds) : EnterSend.waitingNote)
         } else if writing > 0 {
             let long = lastEndingLong.long
@@ -3293,7 +3293,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func showEmptyDictation(seconds: TimeInterval, audio: Recorder.Recording?) {
         if let audio, audio.liveFrames == 0, seconds >= 1 {
             hud.flash("Mic didn't hear you. Try again.", for: 2.5)
-        } else if let audio, audio.frames == 0 {
+        } else if let audio, audio.frames == 0, seconds < TalkKeyState.tapLength {
             hud.hide()
         } else {
             let inputName = audio?.inputName ?? recorder.inputName
@@ -4362,13 +4362,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func endTestRecording() {
         testStop?.cancel()
-        recorder.end()
+        let audio = recorder.end()
         guard let file = testFile else { return }
         testFile = nil
         let frames = file.framePosition
-        if frames == 0 {
+        if audio.liveFrames == 0 || frames == 0 {
             hud.flash("Test recording got no audio. Check the microphone and try again.", for: 3)
-            Log.note("test: 0 frames")
+            Log.note("test: no saved live audio, \(audio.liveFrames) live frames, \(frames) written")
         } else {
             let secs = Int(Double(frames) / file.processingFormat.sampleRate)
             hud.flash("Saved \(secs / 60):\(String(format: "%02d", secs % 60)) to the Desktop", ok: true, for: 3)
