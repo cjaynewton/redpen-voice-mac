@@ -11,8 +11,14 @@ LOG=$(mktemp -t redpen-voice-checks)
 fail() {
   echo ""
   echo "STOPPED: $1"
-  echo "Nothing was built, signed or installed. Last lines of the output:"
-  tail -25 "$LOG"
+  echo "Nothing was built, signed or installed."
+  if grep -qE '^FAIL |error:' "$LOG"; then
+    echo "What failed:"
+    grep -E '^FAIL |error:' "$LOG" | sed 's/\x1b\[[0-9;]*m//g' | head -20
+  else
+    echo "Last lines of the output:"
+    tail -25 "$LOG"
+  fi
   echo "Full output: $LOG"
   exit 1
 }
