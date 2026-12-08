@@ -1,0 +1,31 @@
+#!/bin/zsh
+# Runs every automatic check and stops on the first failure. build.sh and release.sh call this before building,
+# so nothing gets installed or signed unless all checks pass (D-2668).
+#   1. swift run redpen-voice-test   the check program (about 2,200 checks)
+#   2. swift test                    the XCTest suite in Tests/
+# About 1.5 minutes from a clean copy, under 30 seconds when already built.
+cd "${0:A:h}"
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+LOG=$(mktemp -t redpen-voice-checks)
+
+fail() {
+  echo ""
+  echo "STOPPED: $1"
+  echo "Nothing was built, signed or installed. Last lines of the output:"
+  tail -25 "$LOG"
+  echo "Full output: $LOG"
+  exit 1
+}
+
+echo "Running checks (swift run redpen-voice-test)..."
+swift run redpen-voice-test >"$LOG" 2>&1 || fail "the check program failed or did not build."
+summary=$(grep -E '^[0-9]+ passed, [0-9]+ failed$' "$LOG" | tail -1)
+[[ -n "$summary" ]] || fail "the check program did not print its pass/fail summary."
+[[ "$summary" == *" 0 failed" ]] || fail "the check program reported failures ($summary)."
+echo "  $summary"
+
+echo "Running tests (swift test)..."
+swift test >>"$LOG" 2>&1 || fail "swift test failed or did not build."
+echo "  $(grep -E 'Executed [0-9]+ tests' "$LOG" | tail -1 | sed 's/^[[:space:]]*//')"
+rm -f "$LOG"
+echo "All checks passed."
