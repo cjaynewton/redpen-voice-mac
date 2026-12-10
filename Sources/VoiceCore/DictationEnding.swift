@@ -182,4 +182,13 @@ public enum DictationEnding {
               !waitRefuses(kind: kind, inBrowser: inBrowser, ownWindow: ownWindow) else { return false }
         return kind == .text || (clickedSince && settled)
     }
+
+    /// A click releases waiting words only while it is fresh: made after arming, still recent, no key pressed since.
+    public static let waitClickSeconds: TimeInterval = 3
+    public static func freshClick(_ clickAt: Double?, armedAt: Double, now: Double, keyDownAgo: Double) -> Double? {
+        guard let clickAt, clickAt > armedAt,
+              now - clickAt <= waitClickSeconds,
+              now - keyDownAgo <= clickAt else { return nil }
+        return clickAt
+    }
 }

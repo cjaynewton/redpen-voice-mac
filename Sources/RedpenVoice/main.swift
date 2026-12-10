@@ -3132,9 +3132,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         let lastClick = OwnWindowClicks.shared.snapshot().userClickAt
-        let click = lastClick.flatMap { $0 > waiting.armedAt ? $0 : nil }
+        let rawClick = lastClick.flatMap { $0 > waiting.armedAt ? $0 : nil }
         // Mouse-down is seen before the receiving app changes focus. Neither timer can deliver during that gap.
-        if let click, now - click < FinishInBox.mouseSettle { return }
+        if let rawClick, now - rawClick < FinishInBox.mouseSettle { return }
+        let keyDownAgo = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown)
+        let click = DictationEnding.freshClick(lastClick, armedAt: waiting.armedAt, now: now, keyDownAgo: keyDownAgo)
         guard !waiting.requireFreshClick || click != nil else { return }
         guard !Insert.ownWindowInFront, let front = NSWorkspace.shared.frontmostApplication else { waitingUnknown = nil; return }
         Insert.wakeElectron(pid: front.processIdentifier)
@@ -3679,7 +3681,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             // Not in a text box: the words wait for a click into one. Early words left in the first
                             // box wait with them, so a click back into that box completes them there, never twice.
                             Log.note("insert: cursor not in a text box (\(focus.role)), waiting for a click")
-                            self.holdForClick(waitingWords, long: long, early: waitingEarly, requireFreshClick: focus.kind == .text)
+                            self.holdForClick(waitingWords, long: long, early: waitingEarly, requireFreshClick: true)
                             if let takeBack { _ = await takeBack() }
                         } else {
                             let appended = (typedLive > 0 && !whole) || joinRest

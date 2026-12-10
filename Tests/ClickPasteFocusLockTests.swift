@@ -112,4 +112,34 @@ final class ClickPasteFocusLockTests: XCTestCase {
         XCTAssertTrue(activate.contains("lockDraftFocus"))
         XCTAssertTrue(activate.contains("lockPieceFocus"))
     }
+
+    func testFreshClickHelperAndWaitingWiring() throws {
+        let app = try source()
+        let check = try section(app, from: "private func checkWaiting(", to: "private func stopWaiting(")
+        XCTAssertTrue(check.contains("DictationEnding.freshClick("))
+        XCTAssertTrue(check.contains("clickedSince: click != nil"))
+        XCTAssertEqual(DictationEnding.waitClickSeconds, 3)
+        XCTAssertEqual(DictationEnding.freshClick(12, armedAt: 10, now: 12.5, keyDownAgo: 5.0), 12)
+        XCTAssertNil(DictationEnding.freshClick(12, armedAt: 10, now: 42.0, keyDownAgo: 35.0))
+        XCTAssertNil(DictationEnding.freshClick(12, armedAt: 10, now: 12.6, keyDownAgo: 0.2))
+        XCTAssertEqual(DictationEnding.freshClick(12, armedAt: 10, now: 12.2, keyDownAgo: 0.3), 12)
+        XCTAssertNil(DictationEnding.freshClick(9.9, armedAt: 10, now: 10.2, keyDownAgo: 5.0))
+        XCTAssertEqual(DictationEnding.freshClick(12, armedAt: 10, now: 15.0, keyDownAgo: 5.0), 12)
+        XCTAssertNil(DictationEnding.freshClick(12, armedAt: 10, now: 15.01, keyDownAgo: 5.01))
+        XCTAssertEqual(DictationEnding.freshClick(20, armedAt: 10, now: 20.2, keyDownAgo: 7.8), 20)
+    }
+
+    func testEveryWaitCallRequiresFreshClick() throws {
+        let app = try source()
+        let lines = app.components(separatedBy: .newlines)
+        var calls = 0
+        for (i, line) in lines.enumerated() where line.contains("holdForClick(") && !line.contains("private func holdForClick(") {
+            calls += 1
+            let window = lines[i..<min(lines.count, i + 3)].joined(separator: " ")
+            XCTAssertFalse(window.contains("requireFreshClick: false"), "holdForClick call at line \(i + 1) passed false")
+            XCTAssertFalse(window.contains("focus.kind"), "holdForClick call at line \(i + 1) depended on focus.kind")
+            XCTAssertTrue(window.contains("requireFreshClick: true"), "holdForClick call at line \(i + 1) must require a fresh click")
+        }
+        XCTAssertGreaterThanOrEqual(calls, 5)
+    }
 }
