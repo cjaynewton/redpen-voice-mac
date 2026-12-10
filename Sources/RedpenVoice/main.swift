@@ -3505,7 +3505,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             // Everything already went in live. A page/control now in focus must not leave Writing up.
                             inserted = true
                             if !newer {
-                                if handsFree { self.hud.flash("Hands-free done", ok: true) } else { self.hud.hide() }
+                                self.hud.hide(handsFree: handsFree)
                             }
                         } else if newer {
                             // A newer press began, or a held Enter went out before the words were in.
@@ -3516,7 +3516,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             self.fixWatch.watch(text)
                             // Found in a box Voice didn't know as the first one: the first box gives its copy back.
                             if let takeBack { _ = await takeBack() }
-                            if handsFree { self.hud.flash("Hands-free done", ok: true) } else { self.hud.hide() }
+                            self.hud.hide(handsFree: handsFree)
                             Log.note("insert: early words were in the box you finished in, checked text swapped in there")
                         } else if case .sent = back {
                             // Enter or a send was seen going into the box the early words were in (D-998).
@@ -3562,7 +3562,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                 if newer {}
                                 else if Insert.unconfirmed { self.keepForPaste(WordsLand.checkNote) }
                                 else if earlyWordsStayed { self.hud.flash(DictationEnding.earlyWordsNote, for: 3.5) }
-                                else if handsFree { self.hud.flash("Hands-free done", ok: true) } else { self.hud.hide() }
+                                else { self.hud.hide(handsFree: handsFree) }
                             } else if long {
                                 if newer { Log.note("insert: delivery superseded, kept for paste") }
                                 else if typedBox?.sent == true { self.keptAfterSend(typedBox, typed: earlyWords, checked: text) }

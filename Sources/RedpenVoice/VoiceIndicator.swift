@@ -27,33 +27,32 @@ enum VoiceIndicator {
     /// Matches the accepted preview at 116 x 40 points. Amplitude is microphone-driven;
     /// phase only gives that amplitude a smooth flow. Quiet input holds a still, fine mark.
     static func points(shape: Shape, stroke: Int, level: CGFloat, phase: Double,
-                       writing: Bool, reducedMotion: Bool, done: Bool = false) -> [CGPoint] {
+                       reducedMotion: Bool) -> [CGPoint] {
         let strength = sqrt(min(1, max(0, level.isFinite ? level : 0)))
-        let amplitude: CGFloat = reducedMotion ? 6 : 1 + strength * 10
-        let motion = reducedMotion || (!writing && strength < 0.035) ? 0 : phase
-        return (0...48).map { i in
-            let u = CGFloat(i) / 48
-            if done {
-                let t = u * 2
-                return t <= 1 ? CGPoint(x: 49 + 7*t, y: 20 + 6*t) : CGPoint(x: 56 + 14*(t-1), y: 26 - 14*(t-1))
-            }
-            let width: CGFloat = writing ? 46 : 76
-            let x = (116 - width)/2 + u*width
-            let envelope = pow(sin(u * .pi), 1.2)
-            let y: CGFloat
+        let amplitude: CGFloat = reducedMotion ? 6 : 1.2 + strength * 15.5
+        let motion = reducedMotion || strength < 0.035 || !phase.isFinite
+            ? 0 : phase.truncatingRemainder(dividingBy: 20 * .pi)
+        return (0...64).map { i in
+            let u = CGFloat(i) / 64
+            let x = 58 + (u - 0.5) * 100
             switch shape {
             case .ribbon:
-                y = 20 + (writing ? 1.4 : amplitude) * envelope *
-                    (0.76*sin(u*16-motion*4) + 0.24*sin(u*27-motion*3))
+                let envelope = pow(sin(u * .pi), 0.78)
+                let wave = 0.66 * sin(u * 13.5 - motion * 4.2) +
+                    0.24 * sin(u * 23 - motion * 3.1 + 0.8) +
+                    0.10 * sin(u * 7.5 - motion * 2 + 1.9)
+                return CGPoint(x: x, y: 20 + amplitude * envelope * wave)
             case .strokes:
-                let sx: CGFloat = (writing ? 43 : 35) + CGFloat(stroke)*(writing ? 10 : 17) + u*(writing ? 9 : 14)
-                let h: CGFloat = writing ? 4 : 3 + amplitude*(stroke == 1 ? 1.1 : 0.75)
-                return CGPoint(x: sx + 1.1*sin(u * .pi), y: 20 + (0.5-u)*h*2 + 0.7*sin(u * .pi))
+                let sx = 58 + CGFloat(stroke - 1) * 22 + (u - 0.5) * 9
+                let h = 2 + amplitude * (stroke == 1 ? 0.87 : 0.59)
+                return CGPoint(x: sx + sin(u * .pi), y: 20 + (1 - 2 * u) * h)
             case .thread:
-                y = 20 + (stroke == 0 ? 1 : -1) * (writing ? 3 : 1+amplitude*0.72) * envelope *
-                    sin(u*16-motion*3.7+CGFloat(stroke)*0.55)
+                let envelope = pow(sin(u * .pi), 1.25)
+                let strand: CGFloat = stroke == 0 ? 1 : -1
+                let wave = sin(u * 15 - motion * 3.8 + CGFloat(stroke) * 0.65)
+                return CGPoint(x: 58 + (u - 0.5) * 86,
+                               y: 20 + strand * (1 + amplitude * 0.72) * envelope * wave)
             }
-            return CGPoint(x: x, y: y)
         }
     }
 }

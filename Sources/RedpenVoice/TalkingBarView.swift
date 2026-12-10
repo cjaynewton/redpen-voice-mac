@@ -2,36 +2,39 @@ import AppKit
 import CoreText
 import VoiceCore
 
-/// Native design trial. The small Voice mark expands without replacing recording or recovery callbacks.
+/// The unframed Quiet Ink mark and its unified controls and notices.
 @MainActor
 final class TalkingBarView: NSView {
     static func color(_ hex: UInt32) -> NSColor {
         NSColor(srgbRed: CGFloat(hex >> 16 & 255) / 255, green: CGFloat(hex >> 8 & 255) / 255,
                 blue: CGFloat(hex & 255) / 255, alpha: 1)
     }
-    // The overlay stays quiet over other apps, independently of the selected window appearance.
-    static var surface: NSColor { color(0x141518) }
-    static var dock: NSColor { color(0x25272C) }
-    static var border: NSColor { color(0x41454D) }
-    static var text: NSColor { color(0xF5F5F6) }
-    static var body: NSColor { color(0xBDC4CE) }
-    static var label: NSColor { color(0xA6AFBB) }
-    static var red: NSColor { color(0xFF756B) }
+    // The workshop is dark over other apps, regardless of the selected window appearance.
+    static var surface: NSColor { color(0x101116) }
+    static var text: NSColor { color(0xFAFAFA) }
+    static var body: NSColor { color(0xCBD0D8) }
+    static var mint: NSColor { color(0x8CF5C0) }
+    static var amber: NSColor { color(0xF0B85B) }
+
     static func font(_ size: CGFloat, medium: Bool = false) -> NSFont {
-        NSFont.systemFont(ofSize: size, weight: medium ? .medium : .regular)
+        NSFont(name: medium ? "InstrumentSans-Medium" : "InstrumentSans-Regular", size: size)
+            ?? NSFont.systemFont(ofSize: size, weight: medium ? .medium : .regular)
     }
-    static func registerFonts() {
+    static func registerFonts() { _ = registeredFonts }
+    private static let registeredFonts: Void = {
         let roots = [Bundle.main.resourceURL?.appendingPathComponent("Fonts"),
                      URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
                         .deletingLastPathComponent().appendingPathComponent("Resources/Fonts")]
         for root in roots.compactMap({ $0 }) {
             for name in ["InstrumentSans-Regular", "InstrumentSans-Medium"] {
                 let url = root.appendingPathComponent(name + ".ttf")
-                if FileManager.default.fileExists(atPath: url.path) { CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil) }
+                if FileManager.default.fileExists(atPath: url.path) {
+                    CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+                }
             }
             if NSFont(name: "InstrumentSans-Regular", size: 14) != nil { break }
         }
-    }
+    }()
 
     var state = TalkingBar.State.resting
     var indicatorShape = VoiceIndicator.Shape.ribbon
@@ -52,6 +55,7 @@ final class TalkingBarView: NSView {
     var shownMessage: String {
         // Routine listening detail is available on click, not an automatic banner over the user's work.
         // Actual errors and recovery questions use other states and keep their text and choices visible.
+        if state == .done { return "" }
         if state == .listening {
             if !menuOpen { return "" }
             if message.range(of: #"^(\d+ words?|Hands-free · (\d+ words? · )?tap .+ to stop)$"#, options: .regularExpression) != nil { return "" }
@@ -68,9 +72,8 @@ final class TalkingBarView: NSView {
     var phase = 0.0
     var stateAge = 1.0
     var smooth: CGFloat = 0
-    var history = [CGFloat](repeating: 0, count: 90)
     var reducedMotion = false
-    var freeze = false
+    var handsFreeDone = false
     var choices: [String] = []
     var canFinish = true
     var canCancel = true
@@ -89,77 +92,166 @@ final class TalkingBarView: NSView {
     private var moved = false
     private var gripPressed = false
     private var hoverGrip = false
-    private var paintedPoints: [Int: [CGPoint]] = [:]
-    private var lastPaint = Date.timeIntervalSinceReferenceDate
+    private var workshop: WorkshopLayout?
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override var acceptsFirstResponder: Bool { true }
     var railHeight: CGFloat { tucked ? 44 : 40 }
-    var headerHeight: CGFloat { controlsOpen ? 32 : 0 }
-    var actionHeight: CGFloat { controlsOpen ? 44 : microphoneWarning ? 36 : 0 }
-    var detailFrame: CGRect { CGRect(x: 0, y: 0, width: bounds.width, height: max(0, bounds.height - railHeight - 12)) }
-    private func choiceFrames(width: CGFloat) -> [CGRect] {
-        var x: CGFloat = 16, y: CGFloat = 0
-        return choices.map { title in
-            let w = min(max(28, width - 32), ceil((title as NSString).size(withAttributes: [.font: Self.font(14)]).width) + 24)
-            if x > 16 && x + w > width - 16 { x = 16; y += 36 }
-            defer { x += w + 8 }
-            return CGRect(x: x, y: y, width: w, height: 28)
+    var messageFrame: CGRect { workshop?.message ?? .zero }
+    var workshopFrame: CGRect? { workshop?.surface }
+    var controlsWaveFrame: CGRect? { workshop?.wave }
+
+    private struct Action {
+        let title: String
+        let name: String
+        var icon = ""
+        var primary = false
+        var enabled = true
+
+        @MainActor var width: CGFloat {
+            if title.isEmpty { return 32 }
+            return ceil((title as NSString).size(withAttributes: [.font: TalkingBarView.font(14, medium: primary)]).width)
+                + (icon.isEmpty ? 24 : 46)
         }
     }
-    private var choiceHeight: CGFloat { choiceFrames(width: bounds.width).last.map { $0.maxY + 8 } ?? 0 }
-    var messageFrame: CGRect {
-        CGRect(x: 16, y: headerHeight + 10, width: max(0, bounds.width - 32),
-               height: max(0, detailFrame.height - headerHeight - choiceHeight - actionHeight - 20))
+
+    private struct WorkshopLayout {
+        var surface: CGRect
+        var message = CGRect.zero
+        var wave: CGRect?
+        var clock: CGRect?
+        var accent: NSColor?
+        var actions: [(Action, CGRect)] = []
     }
-    var detailHeight: CGFloat {
-        let rect = (shownMessage as NSString).boundingRect(with: NSSize(width: max(28, bounds.width - 32), height: 2000),
-            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: Self.font(15)])
-        return headerHeight + (shownMessage.isEmpty ? 0 : ceil(rect.height) + 20) + choiceHeight + actionHeight
+
+    private static let shadowInset: CGFloat = 12
+    private static let rowHeight: CGFloat = 56
+    private static let padding: CGFloat = 12
+    private static let buttonHeight: CGFloat = 32
+
+    var messageAttributes: [NSAttributedString.Key: Any] {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byWordWrapping
+        return [.font: Self.font(15), .foregroundColor: Self.text, .paragraphStyle: paragraph]
     }
-    func desiredSize(maxWidth: CGFloat) -> CGSize {
-        var size = TrialBarPlacement.size(timer: showTimer, dragged: dragged, expanded: menuOpen && hasRecordingControls, tucked: tucked)
-        if state == .message || state == .needs { size.width = max(size.width, 248) }
-        if !shownMessage.isEmpty || !choices.isEmpty || controlsOpen {
-            let messageWidth = min(480, (shownMessage as NSString).size(withAttributes: [.font: Self.font(15)]).width + 32)
-            let choicesWidth = choices.reduce(CGFloat(24)) { width, title in
-                width + ceil((title as NSString).size(withAttributes: [.font: Self.font(14)]).width) + 32
+
+    func messageHeight(width: CGFloat) -> CGFloat {
+        guard !shownMessage.isEmpty else { return 0 }
+        return ceil((shownMessage as NSString).boundingRect(with: CGSize(width: max(1, width), height: 2000),
+                    options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: messageAttributes).height)
+    }
+
+    private var noticeActions: [Action] {
+        if microphoneWarning {
+            return [Action(title: "Check microphone", name: "settings", primary: true),
+                    Action(title: "", name: "dismiss-mic", icon: "x")]
+        }
+        return choices.enumerated().map { index, title in
+            Action(title: title, name: "choice\(index)", icon: title == "Copy" ? "check" : "", primary: index == 0)
+        }
+    }
+
+    private func workshopLayout(width: CGFloat) -> WorkshopLayout? {
+        guard !tucked, controlsOpen || microphoneWarning || !shownMessage.isEmpty || !choices.isEmpty else {
+            return nil
+        }
+        let inset = Self.shadowInset, pad = Self.padding, row = Self.rowHeight
+        let left = inset + pad, right = width - left
+        var layout = WorkshopLayout(surface: CGRect(x: inset, y: inset, width: width - 2 * inset, height: row))
+        if controlsOpen {
+            let finish = Action(title: "Finish", name: "finish", icon: "check", primary: true, enabled: canFinish)
+            let cancel = Action(title: "", name: "cancel", icon: "x", enabled: canCancel)
+            let settings = Action(title: "", name: "settings", icon: "overflow")
+            let detailHeight = messageHeight(width: right - left)
+            let addedHeight = detailHeight > 0 ? detailHeight + 12 : 0
+            let rowTop = inset + addedHeight
+            let y = rowTop + (row - Self.buttonHeight) / 2
+            var x = right
+            for action in [settings, cancel, finish] {
+                x -= action.width
+                layout.actions.insert((action, CGRect(x: x, y: y, width: action.width, height: Self.buttonHeight)), at: 0)
+                x -= 6
             }
-            size.width = min(maxWidth, max(size.width, messageWidth, min(480, choicesWidth)))
-            let old = frame.size
-            setFrameSize(NSSize(width: size.width, height: old.height))
-            size.height += detailHeight + 12
-            setFrameSize(old)
+            let clockX = min(left + 116, x - 51)
+            layout.clock = CGRect(x: clockX, y: rowTop, width: 50, height: row)
+            layout.wave = CGRect(x: left, y: rowTop, width: max(0, clockX - left - 4), height: row)
+            layout.message = CGRect(x: left, y: inset + 8, width: right - left, height: detailHeight)
+            layout.surface.size.height += addedHeight
+            return layout
+        }
+
+        let actions = noticeActions
+        let accent = microphoneWarning ? Self.amber : choices.first == "Copy" || success ? Self.mint : nil
+        let textX = left + (accent == nil ? 0 : 48)
+        let actionsWidth = actions.map(\.width).reduce(0, +) + CGFloat(max(0, actions.count - 1)) * 8
+        let inlineTextWidth = right - textX - actionsWidth - (actions.isEmpty ? 0 : 14)
+        let inline = inlineTextWidth >= 120 || actions.isEmpty
+        let textWidth = max(1, inline ? inlineTextWidth : right - textX)
+        let textHeight = messageHeight(width: textWidth)
+        if inline {
+            layout.surface.size.height = max(row, textHeight + 2 * pad)
+            let midY = layout.surface.midY
+            layout.message = CGRect(x: textX, y: midY - textHeight / 2, width: textWidth, height: textHeight)
+            var x = right - actionsWidth
+            for action in actions {
+                layout.actions.append((action, CGRect(x: x, y: midY - Self.buttonHeight / 2,
+                                                      width: action.width, height: Self.buttonHeight)))
+                x += action.width + 8
+            }
+        } else {
+            layout.message = CGRect(x: textX, y: inset + pad, width: textWidth, height: textHeight)
+            var x = left, y = layout.message.maxY + 10
+            for action in actions {
+                let actionWidth = min(action.width, right - left)
+                if x > left && x + actionWidth > right { x = left; y += Self.buttonHeight + 6 }
+                layout.actions.append((action, CGRect(x: x, y: y, width: actionWidth, height: Self.buttonHeight)))
+                x += actionWidth + 8
+            }
+            layout.surface.size.height = y + Self.buttonHeight + pad - inset
+        }
+        if let accent {
+            layout.accent = accent
+            layout.wave = CGRect(x: left, y: layout.message.midY - 8, width: 34, height: 16)
+        }
+        return layout
+    }
+
+    func desiredSize(maxWidth: CGFloat) -> CGSize {
+        let expanded = controlsOpen || microphoneWarning || !shownMessage.isEmpty || !choices.isEmpty
+        let timed = showTimer && (state == .resting || state == .listening)
+        var size = TrialBarPlacement.size(timer: timed, dragged: dragged, expanded: controlsOpen, tucked: tucked)
+        if state == .done { size.height = QuietInkMotion.completionHeight }
+        if expanded && !controlsOpen {
+            let messageWidth = ceil((shownMessage as NSString).size(withAttributes: messageAttributes).width)
+            let actionWidth = noticeActions.reduce(CGFloat(0)) { $0 + $1.width + 8 }
+            let accentWidth: CGFloat = microphoneWarning || choices.first == "Copy" || success ? 48 : 0
+            size.width = min(540, max(248, messageWidth + actionWidth + accentWidth + 64))
         }
         size.width = min(maxWidth, size.width)
+        if let layout = workshopLayout(width: size.width) {
+            size.height = layout.surface.maxY + Self.shadowInset
+        }
         return size
     }
 
     func rebuildControls() {
-        buttons.forEach { $0.removeFromSuperview() }; buttons.removeAll()
-        func button(_ title: String, _ hint: String, _ icon: String, _ action: String, _ rect: CGRect,
-                    enabled: Bool = true, primary: Bool = false) {
-            let b = BarButton(frame: rect)
-            b.title = title; b.hint = hint; b.icon = icon; b.primary = primary; b.isEnabled = enabled
-            b.run = { [weak self] in self?.onAction(action) }
-            b.setAccessibilityLabel(title.isEmpty ? "Close controls" : title)
-            b.setAccessibilityHelp(hint)
-            addSubview(b); buttons.append(b)
-        }
-        if controlsOpen {
-            let y = detailFrame.maxY - 40
-            button("Finish", "", "", "finish", CGRect(x: 12, y: y, width: 66, height: 30), enabled: canFinish, primary: true)
-            buttons.last?.selected = true
-            button("Cancel", "", "", "cancel", CGRect(x: 82, y: y, width: 68, height: 30), enabled: canCancel)
-            button("Settings…", "", "", "settings", CGRect(x: bounds.width - 104, y: y, width: 92, height: 30))
-            button("", "", "x", "dismiss", CGRect(x: bounds.width - 36, y: 7, width: 24, height: 24))
-        } else if microphoneWarning {
-            button("Check microphone", "", "", "settings",
-                   CGRect(x: (bounds.width - 160)/2, y: detailFrame.maxY - 34, width: 160, height: 30))
-        }
-        for (index, rect) in choiceFrames(width: bounds.width).enumerated() {
-            button(choices[index], "", "", "choice\(index)", rect.offsetBy(dx: 0, dy: detailFrame.maxY - choiceHeight - actionHeight))
-            buttons.last?.selected = true
+        buttons.forEach { $0.removeFromSuperview() }
+        buttons.removeAll()
+        workshop = workshopLayout(width: bounds.width)
+        for (action, frame) in workshop?.actions ?? [] {
+            let button = BarButton(frame: frame)
+            button.title = action.title
+            button.icon = action.icon
+            button.primary = action.primary
+            button.isEnabled = action.enabled
+            button.run = { [weak self] in self?.onAction(action.name) }
+            let label = action.title.isEmpty
+                ? (action.name == "dismiss-mic" ? "Dismiss microphone warning" : action.name.capitalized)
+                : action.title
+            button.setAccessibilityLabel(label)
+            button.toolTip = label
+            addSubview(button)
+            buttons.append(button)
         }
         setAccessibilityElement(true)
         setAccessibilityRole(menuOpen || !choices.isEmpty || state == .message || state == .needs ? .group : .button)
@@ -261,163 +353,286 @@ final class TalkingBarView: NSView {
     }
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 { onAction("dismiss") }
-        else if event.keyCode == 36 || event.keyCode == 49 { onAction(tucked ? "reveal" : state == .resting ? "start" : "options") }
-        else { onAction("dismiss") }
+        else if event.keyCode == 36 || event.keyCode == 49 { _ = accessibilityPerformPress() }
+        else { super.keyDown(with: event) }
     }
 
     override func draw(_ dirtyRect: NSRect) {
         // Clear previously painted pixels when a full notice contracts into the transparent mark.
-        (previewBackdrop ?? .clear).setFill(); bounds.fill(using: .copy)
+        (previewBackdrop ?? .clear).setFill()
+        bounds.fill(using: .copy)
         NSGraphicsContext.current?.compositingOperation = .sourceOver
+        guard let cg = NSGraphicsContext.current?.cgContext else { return }
         if tucked {
-            Self.label.setFill()
-            NSBezierPath(roundedRect: CGRect(x: 4, y: (bounds.height-18)/2, width: 3, height: 18), xRadius: 1.5, yRadius: 1.5).fill()
+            Self.body.setFill()
+            NSBezierPath(roundedRect: CGRect(x: 4, y: (bounds.height - 18) / 2, width: 3, height: 18),
+                         xRadius: 1.5, yRadius: 1.5).fill()
             return
         }
-        if detailFrame.height > 0 && (!microphoneWarning || controlsOpen) {
-            Self.surface.setFill()
-            NSBezierPath(roundedRect: detailFrame, xRadius: 8, yRadius: 8).fill()
-        }
-        if controlsOpen {
-            let heading = state == .writing ? "Writing" : microphoneWarning ? "Microphone" : "Recording"
-            (heading as NSString).draw(at: CGPoint(x: 16, y: 13), withAttributes: [.font: Self.font(13, medium: true), .foregroundColor: Self.text])
-        }
-        if !shownMessage.isEmpty {
-            let paragraph = NSMutableParagraphStyle(); paragraph.lineBreakMode = .byWordWrapping
-            if microphoneWarning && !controlsOpen { paragraph.alignment = .center }
-            let shadow = NSShadow(); shadow.shadowColor = NSColor.black.withAlphaComponent(0.85); shadow.shadowBlurRadius = 3
-            (shownMessage as NSString).draw(in: messageFrame, withAttributes: [.font: Self.font(15),
-                .foregroundColor: Self.body, .paragraphStyle: paragraph, .shadow: shadow])
-        }
-        drawWave()
-    }
-
-    private func drawWave() {
-        let writing = state == .writing
-        let timed = showTimer && !menuOpen && !writing
-        let origin = CGPoint(x: timed ? (bounds.width-164)/2 : (bounds.width-116)/2,
-                             y: bounds.height-40)
-        let count = state == .done ? 1 : indicatorShape == .strokes ? 3 : indicatorShape == .thread ? 2 : 1
-        let level: CGFloat = recordingActive ? smooth : 0
-        let phase = freeze ? 1.2 : self.phase
-        let ink = state == .resting ? indicatorColour.withAlphaComponent(0.65) : indicatorColour
-        let highlight = ink.blended(withFraction: 0.5, of: .white) ?? .white
-        let now = Date.timeIntervalSinceReferenceDate
-        let blend = freeze || reducedMotion ? 1 : 1-exp(-min(0.2, max(0, now-lastPaint))*15)
-        lastPaint = now
-        NSGraphicsContext.saveGraphicsState()
-        let move = NSAffineTransform(); move.translateX(by: origin.x, yBy: origin.y); move.concat()
-        for stroke in 0..<count {
-            let target = VoiceIndicator.points(shape: indicatorShape, stroke: stroke, level: level, phase: phase,
-                                               writing: writing, reducedMotion: reducedMotion, done: state == .done)
-                .map { CGPoint(x: $0.x, y: $0.y-(writing ? 6 : 0)) }
-            let previous = paintedPoints[stroke] ?? target
-            let points = zip(previous, target).map { a, b in CGPoint(x: a.x+(b.x-a.x)*blend, y: a.y+(b.y-a.y)*blend) }
-            paintedPoints[stroke] = points
-            func path(_ points: [CGPoint]) -> NSBezierPath {
-                let p = NSBezierPath(); p.lineCapStyle = .round; p.lineJoinStyle = .round
-                for (i, point) in points.enumerated() { if i == 0 { p.move(to: point) } else { p.line(to: point) } }
-                return p
+        if let workshop {
+            drawWorkshop(workshop.surface, in: cg)
+            if !shownMessage.isEmpty {
+                (shownMessage as NSString).draw(with: workshop.message,
+                    options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: messageAttributes)
             }
-            let p = path(points)
-            let width: CGFloat = indicatorShape == .thread ? 1.3 : indicatorShape == .strokes ? 2.7 : 2.8
-            // A tight dark keyline keeps the colour legible on light windows without framing it.
-            NSColor.black.withAlphaComponent(0.3).setStroke(); p.lineWidth = width+1; p.stroke()
-            NSGraphicsContext.saveGraphicsState()
-            let glow = NSShadow(); glow.shadowColor = ink.withAlphaComponent(0.22)
-            glow.shadowBlurRadius = 3; glow.shadowOffset = .zero; glow.set()
-            ink.setStroke(); p.lineWidth = width; p.stroke()
-            NSGraphicsContext.restoreGraphicsState()
-            highlight.withAlphaComponent(0.65).setStroke(); p.lineWidth = 0.7; p.stroke()
-            if writing && !reducedMotion && stroke == 0 {
-                let start = Int((phase*0.55).truncatingRemainder(dividingBy: 1)*41)
-                let spark = path(Array(points[max(0,start)..<min(49,max(0,start)+7)]))
-                highlight.setStroke(); spark.lineWidth = 1.4; spark.stroke()
+            if let wave = workshop.wave {
+                if let accent = workshop.accent {
+                    drawFilament(at: CGPoint(x: wave.midX, y: wave.midY), width: wave.width, ink: accent, in: cg)
+                } else {
+                    drawMark(at: CGPoint(x: wave.midX, y: wave.midY), scale: min(1, wave.width / 108), in: cg)
+                }
             }
-        }
-        if state != .done && !writing && state != .resting {
-            (microphoneWarning ? Self.color(0xE4B365) : ink).setFill()
-            NSBezierPath(ovalIn: CGRect(x: 98, y: 18.5, width: 3, height: 3)).fill()
-        }
-        NSGraphicsContext.restoreGraphicsState()
-        let shadow = NSShadow(); shadow.shadowColor = NSColor.black; shadow.shadowBlurRadius = 3
-        if writing {
-            let title = "Writing…" as NSString
-            let attrs: [NSAttributedString.Key: Any] = [.font: Self.font(12, medium: true), .foregroundColor: Self.text, .shadow: shadow]
-            title.draw(at: CGPoint(x: (bounds.width-title.size(withAttributes: attrs).width)/2, y: bounds.height-15), withAttributes: attrs)
-        } else if timed {
-            let clock = "\(seconds / 60):\(String(format: "%02d", seconds % 60))"
-            (clock as NSString).draw(at: CGPoint(x: origin.x+117, y: bounds.height-27), withAttributes:
-                [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular), .foregroundColor: Self.text, .shadow: shadow])
+            if let clock = workshop.clock {
+                drawClock(at: CGPoint(x: clock.minX, y: clock.midY))
+                cg.setFillColor(NSColor.white.withAlphaComponent(0.08).cgColor)
+                cg.fill(CGRect(x: clock.maxX, y: clock.midY - 12, width: 1, height: 24))
+            }
+        } else {
+            let timed = showTimer && (state == .resting || state == .listening)
+            let center = CGPoint(x: bounds.midX - (timed ? 24 : 0), y: bounds.midY)
+            drawMark(at: center, scale: 1, in: cg)
+            if timed { drawClock(at: CGPoint(x: center.x + 58, y: center.y)) }
         }
     }
 
-    static func drawIcon(_ name: String, in rect: CGRect, color: NSColor) {
-        NSGraphicsContext.saveGraphicsState(); defer { NSGraphicsContext.restoreGraphicsState() }
-        let transform = AffineTransform(translationByX: rect.minX, byY: rect.minY)
-        let t = NSAffineTransform(transform: transform); t.concat()
-        let scale = NSAffineTransform(); scale.scaleX(by: rect.width / 24, yBy: rect.height / 24); scale.concat()
-        let p = NSBezierPath(); p.lineWidth = name == "check" ? 2.2 : 1.8; p.lineCapStyle = .square
-        func line(_ points: [(CGFloat, CGFloat)]) {
-            for (i, pt) in points.enumerated() { if i == 0 { p.move(to: CGPoint(x: pt.0, y: pt.1)) } else { p.line(to: CGPoint(x: pt.0, y: pt.1)) } }
+    private func drawWorkshop(_ rect: CGRect, in cg: CGContext) {
+        let outline = CGPath(roundedRect: rect, cornerWidth: 3, cornerHeight: 3, transform: nil)
+        cg.saveGState()
+        cg.setShadow(offset: CGSize(width: 0, height: -3), blur: 9,
+                     color: NSColor.black.withAlphaComponent(0.52).cgColor)
+        cg.setFillColor(Self.surface.cgColor)
+        cg.addPath(outline)
+        cg.fillPath()
+        cg.restoreGState()
+
+        cg.saveGState()
+        cg.addPath(outline)
+        cg.clip()
+        if let gradient = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB),
+            colors: [Self.color(0x1C1E26).cgColor, Self.surface.cgColor] as CFArray, locations: nil) {
+            cg.drawLinearGradient(gradient, start: CGPoint(x: rect.midX, y: rect.minY),
+                                  end: CGPoint(x: rect.midX, y: rect.maxY), options: [])
         }
-        switch name {
-        case "mic", "mic-off":
-            p.appendRoundedRect(CGRect(x: 9, y: 2, width: 6, height: 13), xRadius: 3, yRadius: 3)
-            p.move(to: CGPoint(x: 6, y: 10)); p.line(to: CGPoint(x: 6, y: 12))
-            p.curve(to: CGPoint(x: 18, y: 12), controlPoint1: CGPoint(x: 6, y: 20), controlPoint2: CGPoint(x: 18, y: 20))
-            p.line(to: CGPoint(x: 18, y: 10)); line([(12,18),(12,22)]); line([(8,22),(16,22)])
-        case "check": line([(4.8,12),(9.6,16.8),(19.2,6)])
-        case "x": line([(6,6),(18,18)]); line([(18,6),(6,18)])
-        case "up": line([(6,14.4),(12,8.4),(18,14.4)])
-        case "down": line([(6,9.6),(12,15.6),(18,9.6)])
-        case "paste": line([(8.4,6),(4.8,6),(4.8,20.4),(19.2,20.4),(19.2,6),(15.6,6)]); p.appendRect(CGRect(x: 8.4, y: 3.6, width: 7.2, height: 4.8)); line([(8.4,12),(15.6,12)]); line([(8.4,15.6),(13.2,15.6)])
-        case "notes": p.appendRect(CGRect(x: 4.8, y: 3.6, width: 14.4, height: 16.8)); line([(8.4,8.4),(15.6,8.4)]); line([(8.4,12),(15.6,12)]); line([(8.4,15.6),(12,15.6)])
-        case "settings": line([(3.6,7.2),(20.4,7.2)]); line([(3.6,16.8),(20.4,16.8)]); line([(8.4,3.6),(8.4,10.8)]); line([(15.6,13.2),(15.6,20.4)])
-        default: break
+        cg.setStrokeColor(NSColor.white.withAlphaComponent(0.06).cgColor)
+        cg.setLineWidth(2)
+        cg.addPath(outline)
+        cg.strokePath()
+        cg.setFillColor(NSColor.white.withAlphaComponent(0.11).cgColor)
+        cg.fill(CGRect(x: rect.minX + 3, y: rect.minY + 1, width: rect.width - 6, height: 0.5))
+        cg.restoreGState()
+    }
+
+    private func drawClock(at point: CGPoint) {
+        let clock = "\(seconds / 60):\(String(format: "%02d", seconds % 60))"
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 14, weight: .medium),
+            .foregroundColor: Self.text.withAlphaComponent(0.86)
+        ]
+        (clock as NSString).draw(at: CGPoint(x: point.x, y: point.y - (clock as NSString).size(withAttributes: attrs).height / 2),
+                                withAttributes: attrs)
+    }
+
+    private func drawMark(at center: CGPoint, scale: CGFloat, in cg: CGContext) {
+        guard scale > 0 else { return }
+        cg.saveGState()
+        defer { cg.restoreGState() }
+        cg.translateBy(x: center.x, y: center.y)
+        cg.scaleBy(x: scale, y: scale)
+        switch state {
+        case .resting:
+            drawFilament(at: .zero, width: QuietInkMotion.restingWidth,
+                         ink: indicatorColour.withAlphaComponent(0.72), in: cg)
+        case .writing:
+            let settled = QuietInkMotion.settled(at: stateAge, reducedMotion: reducedMotion)
+            if settled < 1 {
+                drawListeningWave(flatten: settled, in: cg)
+            }
+            let filamentOpacity = indicatorShape == .ribbon && settled < 1 ? 0 : settled
+            if filamentOpacity > 0 {
+                drawFilament(at: .zero, width: QuietInkMotion.filamentWidth,
+                             ink: indicatorColour.withAlphaComponent(filamentOpacity), in: cg)
+            }
+            if let bead = QuietInkMotion.bead(at: stateAge, reducedMotion: reducedMotion) {
+                let x = (bead - 0.5) * QuietInkMotion.filamentWidth
+                let opacity = min(1, 12 * min(bead, 1 - bead))
+                cg.saveGState()
+                cg.clip(to: CGRect(x: -48, y: -4, width: 96, height: 8))
+                bloom(at: CGPoint(x: x, y: 0), radius: 5, ink: .white, opacity: opacity * 0.55, in: cg)
+                cg.setFillColor(NSColor.white.withAlphaComponent(opacity * 0.87).cgColor)
+                cg.fillEllipse(in: CGRect(x: x - 2.4, y: -0.8, width: 4.8, height: 1.6))
+                cg.restoreGState()
+            }
+        case .done:
+            let motion = QuietInkMotion.completion(at: stateAge, handsFree: handsFreeDone, reducedMotion: reducedMotion)
+            drawFilament(at: .zero, width: motion.filamentWidth, ink: indicatorColour, in: cg)
+            if motion.dropRadius > 0 {
+                bloom(at: .zero, radius: 24, ink: Self.mint, opacity: motion.opacity * 0.36, in: cg)
+                cg.setFillColor(Self.mint.withAlphaComponent(motion.opacity).cgColor)
+                let r = motion.dropRadius
+                cg.fillEllipse(in: CGRect(x: -r, y: -r, width: 2 * r, height: 2 * r))
+            }
+            for ring in motion.ripples {
+                cg.setStrokeColor(Self.mint.withAlphaComponent(ring.opacity * motion.opacity).cgColor)
+                cg.setLineWidth(ring.width)
+                let r = ring.radius
+                cg.strokeEllipse(in: CGRect(x: -r, y: -r, width: 2 * r, height: 2 * r))
+            }
+        case .listening:
+            drawListeningWave(flatten: 0, in: cg)
+        case .needs:
+            drawFilament(at: .zero, width: 44, ink: Self.amber, in: cg)
+        case .message:
+            break
         }
-        color.setStroke(); p.stroke()
-        if name == "mic-off" {
-            let slash = NSBezierPath(); slash.move(to: CGPoint(x: 4, y: 2)); slash.line(to: CGPoint(x: 21, y: 21))
-            slash.lineWidth = 5; surface.setStroke(); slash.stroke()
-            slash.lineWidth = 1.8; color.setStroke(); slash.stroke()
+    }
+
+    private func drawListeningWave(flatten: CGFloat, in cg: CGContext) {
+        let count = indicatorShape == .strokes ? 3 : indicatorShape == .thread ? 2 : 1
+        for index in 0..<count {
+            let points = VoiceIndicator.points(shape: indicatorShape, stroke: index, level: smooth, phase: phase,
+                                               reducedMotion: reducedMotion).map {
+                CGPoint(x: ($0.x - 58) * (1 - 0.04 * flatten), y: ($0.y - 20) * (1 - flatten))
+            }
+            if indicatorShape == .ribbon {
+                drawSilk(points, ink: indicatorColour, endWidth: 1.2, middleWidth: 3.6 - 1.5 * flatten, in: cg)
+            } else {
+                let alpha: CGFloat = index == 1 && indicatorShape == .thread ? 0.72 : 1
+                let width: CGFloat = indicatorShape == .strokes ? 3.0 : 1.7
+                drawSilk(points, ink: indicatorColour.withAlphaComponent(alpha * (1 - flatten)),
+                         endWidth: width * 0.7, middleWidth: width, in: cg)
+            }
         }
+    }
+
+    private func drawFilament(at center: CGPoint, width: CGFloat, ink: NSColor, in cg: CGContext) {
+        guard width > 0.1 else { return }
+        let points = (0...16).map { CGPoint(x: center.x + (CGFloat($0) / 16 - 0.5) * width, y: center.y) }
+        drawSilk(points, ink: ink, endWidth: 1.1, middleWidth: 2.1, in: cg)
+    }
+
+    private func drawSilk(_ points: [CGPoint], ink: NSColor, endWidth: CGFloat, middleWidth: CGFloat, in cg: CGContext) {
+        // Offset the sampled centreline along its normals to make one smooth, filled ribbon.
+        var upper: [CGPoint] = [], lower: [CGPoint] = []
+        for i in points.indices {
+            let before = points[max(0, i - 1)], after = points[min(points.count - 1, i + 1)]
+            let dx = after.x - before.x, dy = after.y - before.y
+            let u = CGFloat(i) / CGFloat(points.count - 1)
+            let radius = (endWidth + (middleWidth - endWidth) * pow(sin(u * .pi), 0.55)) / 2
+            let length = max(hypot(dx, dy), 0.0001)
+            let nx = -dy / length * radius, ny = dx / length * radius
+            upper.append(CGPoint(x: points[i].x + nx, y: points[i].y + ny))
+            lower.append(CGPoint(x: points[i].x - nx, y: points[i].y - ny))
+        }
+        let path = CGMutablePath()
+        path.addLines(between: upper + lower.reversed())
+        path.closeSubpath()
+        cg.saveGState()
+        cg.setStrokeColor(NSColor.black.withAlphaComponent(0.38 * ink.alphaComponent).cgColor)
+        cg.setLineWidth(1.1)
+        cg.setLineJoin(.round)
+        cg.addPath(path)
+        cg.strokePath()
+        cg.setShadow(offset: .zero, blur: 4, color: ink.withAlphaComponent(0.45 * ink.alphaComponent).cgColor)
+        cg.setFillColor(ink.cgColor)
+        cg.addPath(path)
+        cg.fillPath()
+        cg.restoreGState()
+    }
+
+    private func bloom(at center: CGPoint, radius: CGFloat, ink: NSColor, opacity: CGFloat, in cg: CGContext) {
+        guard let gradient = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB),
+            colors: [ink.withAlphaComponent(opacity).cgColor, ink.withAlphaComponent(0).cgColor] as CFArray,
+            locations: nil) else { return }
+        cg.drawRadialGradient(gradient, startCenter: center, startRadius: 0, endCenter: center, endRadius: radius, options: [])
     }
 }
 
 @MainActor
 private final class BarButton: NSButton {
-    var hint = "", icon = ""
-    var primary = false, selected = false
+    var icon = ""
+    var primary = false
     var run: () -> Void = {}
     private var hovered = false
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override init(frame: NSRect) {
-        super.init(frame: frame); isBordered = false; target = self; action = #selector(activate)
+        super.init(frame: frame)
+        isBordered = false
+        target = self
+        action = #selector(activate)
         setButtonType(.momentaryChange)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
     @objc private func activate() { run() }
     override func updateTrackingAreas() {
-        super.updateTrackingAreas(); trackingAreas.forEach(removeTrackingArea)
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
         addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
     }
     override func mouseEntered(with event: NSEvent) { hovered = true; needsDisplay = true }
     override func mouseExited(with event: NSEvent) { hovered = false; needsDisplay = true }
+
     override func draw(_ dirtyRect: NSRect) {
-        if selected || (isEnabled && (hovered || isHighlighted)) { TalkingBarView.dock.setFill(); bounds.fill() }
-        let ink = isEnabled ? (primary ? TalkingBarView.text : TalkingBarView.body) : TalkingBarView.label.withAlphaComponent(0.45)
-        if title.isEmpty {
-            TalkingBarView.drawIcon(icon, in: CGRect(x: (bounds.width - 18) / 2, y: (bounds.height - 18) / 2, width: 18, height: 18), color: TalkingBarView.text)
-        } else {
-            if !icon.isEmpty { TalkingBarView.drawIcon(icon, in: CGRect(x: 9, y: (bounds.height - 16) / 2, width: 16, height: 16), color: ink) }
-            let font = TalkingBarView.font(14, medium: primary)
-            let text = NSAttributedString(string: title, attributes: [.font: font, .foregroundColor: ink])
-            text.draw(at: CGPoint(x: icon.isEmpty ? 12 : 34, y: (bounds.height - text.size().height) / 2))
-            let hint = NSAttributedString(string: hint, attributes: [.font: TalkingBarView.font(14), .foregroundColor: isEnabled ? TalkingBarView.label : ink])
-            hint.draw(at: CGPoint(x: bounds.width - hint.size().width - 9, y: (bounds.height - hint.size().height) / 2))
+        let shape = NSBezierPath(roundedRect: bounds, xRadius: 2, yRadius: 2)
+        let highlighted = isEnabled && (hovered || isHighlighted)
+        if primary || highlighted {
+            let background = primary
+                ? TalkingBarView.color(highlighted ? 0xFFFFFF : 0xF3F3F1).withAlphaComponent(isEnabled ? 1 : 0.38)
+                : NSColor.white.withAlphaComponent(0.08)
+            background.setFill()
+            shape.fill()
         }
-        if window?.firstResponder === self { TalkingBarView.label.setStroke(); let p = NSBezierPath(rect: bounds.insetBy(dx: 1, dy: 1)); p.lineWidth = 1; p.stroke() }
+        let ink = (primary ? TalkingBarView.color(0x0B0C0F) : TalkingBarView.body)
+            .withAlphaComponent(isEnabled || primary ? 1 : 0.35)
+        let font = TalkingBarView.font(14, medium: primary)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingTail
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: ink, .paragraphStyle: paragraph]
+        let titleWidth = min(bounds.width - 8, ceil((title as NSString).size(withAttributes: attrs).width))
+        let iconWidth: CGFloat = icon.isEmpty ? 0 : 14
+        let gap: CGFloat = !icon.isEmpty && !title.isEmpty ? 6 : 0
+        let start = max(4, bounds.midX - (titleWidth + iconWidth + gap) / 2)
+        if !icon.isEmpty {
+            drawIcon(at: CGPoint(x: start + iconWidth / 2, y: bounds.midY), ink: ink)
+        }
+        if !title.isEmpty {
+            let height = ceil((title as NSString).size(withAttributes: attrs).height)
+            let x = start + iconWidth + gap
+            (title as NSString).draw(with: CGRect(x: x, y: bounds.midY - height / 2,
+                width: bounds.width - x - 4, height: height),
+                options: [.usesLineFragmentOrigin, .usesFontLeading, .truncatesLastVisibleLine], attributes: attrs)
+        }
+        if window?.firstResponder === self {
+            TalkingBarView.body.setStroke()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 2, yRadius: 2).stroke()
+        }
+    }
+
+    private func drawIcon(at center: CGPoint, ink: NSColor) {
+        let x = center.x, y = center.y, path = NSBezierPath()
+        switch icon {
+        case "check":
+            path.move(to: CGPoint(x: x - 4, y: y))
+            path.line(to: CGPoint(x: x - 1, y: y + 3))
+            path.line(to: CGPoint(x: x + 4, y: y - 3))
+        case "x":
+            path.move(to: CGPoint(x: x - 4, y: y - 4))
+            path.line(to: CGPoint(x: x + 4, y: y + 4))
+            path.move(to: CGPoint(x: x + 4, y: y - 4))
+            path.line(to: CGPoint(x: x - 4, y: y + 4))
+        case "overflow":
+            ink.setFill()
+            for offset in [-4.0, 0, 4] {
+                NSBezierPath(ovalIn: CGRect(x: x + offset - 1, y: y - 1, width: 2, height: 2)).fill()
+            }
+            return
+        default:
+            return
+        }
+        ink.setStroke()
+        path.lineWidth = 1.6
+        path.lineCapStyle = .round
+        path.lineJoinStyle = .round
+        path.stroke()
     }
 }
