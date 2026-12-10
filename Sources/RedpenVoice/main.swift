@@ -2005,6 +2005,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var nextDraft = 0
         var box: (pid: pid_t, element: AXUIElement)?
         var draftsStopped = false, checksStopped = false
+        var handsFree = false
         /// Words heard in drafts so far, typed or not, and why drafts stopped: for the bar (D-972).
         var heard = 0
         var stopWhy: TalkingWords.Stop?
@@ -2497,7 +2498,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         switch outcome {
         case .landed:
-            if delivery == d.generation { hud.hide() }
+            if delivery == d.generation { hud.hide(handsFree: d.handsFree) }
             return .landed
         case .noBox:
             // The cursor left for a place that takes no typing: the general ending waits for a click.
@@ -2547,7 +2548,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // Not confirmed: the general ending reads the box the cursor is in and lands what isn't there.
                 if let start, await swapEnding(d, start, text: text) {
                     end = .landed
-                    if delivery == d.generation { hud.hide() }
+                    if delivery == d.generation { hud.hide(handsFree: d.handsFree) }
                 } else { end = .deliver(takeBack: false) }
             case .takeBackThenDeliver: end = .deliver(takeBack: true)
             case .deliver: end = .deliver(takeBack: false)
@@ -2662,7 +2663,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Take back can't remove the whole long talk, so it removes nothing, as after any draft ending.
             Insert.forgetLast()
             if pasted.posted, !pasted.landed { end = .uncertain }
-            if pasted.landed { end = .landed; if mine() { hud.hide() } }
+            if pasted.landed { end = .landed; if mine() { hud.hide(handsFree: d.handsFree) } }
             else if start.sent, mine() { keptAfterSend(start, typed: d.runs.map(\.text).joined(), checked: text) }
             else if needsPaste, !pasted.posted, mine(), !d.owner.isCancelled {
                 // The paste never went out (another paste still settling, or the cursor moved): the general ending
@@ -3490,6 +3491,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         liveWordsDictation = nil
         let handsFree = wasHandsFree
         wasHandsFree = false
+        myDrafting?.handsFree = handsFree
         // The engine this dictation started with, for its day's numbers, even if Settings changes it before it's written.
         let engineName = sessionEngine
         let endingEnterRevision = enterRevision
@@ -3654,7 +3656,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             // Everything already went in live. A page/control now in focus must not leave Writing up.
                             inserted = true
                             if !newer {
-                                if handsFree { self.hud.flash("Hands-free done", ok: true) } else { self.hud.hide() }
+                                self.hud.hide(handsFree: handsFree)
                             }
                         } else if newer {
                             // A newer press began, or a held Enter went out before the words were in.
@@ -3665,7 +3667,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             self.fixWatch.watch(text)
                             // Found in a box Voice didn't know as the first one: the first box gives its copy back.
                             if let takeBack { _ = await takeBack() }
-                            if handsFree { self.hud.flash("Hands-free done", ok: true) } else { self.hud.hide() }
+                            self.hud.hide(handsFree: handsFree)
                             Log.note("insert: early words were in the box you finished in, checked text swapped in there")
                         } else if typedBox?.sent == true || back == .sent {
                             // Enter or a send was seen going into the box the early words were in (D-998).
@@ -3711,7 +3713,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                 if newer {}
                                 else if Insert.unconfirmed { self.keepForPaste(WordsLand.checkNote) }
                                 else if earlyWordsStayed { self.hud.flash(DictationEnding.earlyWordsNote, for: 3.5) }
-                                else if handsFree { self.hud.flash("Hands-free done", ok: true) } else { self.hud.hide() }
+                                else { self.hud.hide(handsFree: handsFree) }
                             } else if long {
                                 if newer { Log.note("insert: delivery superseded, kept for paste") }
                                 else if typedBox?.sent == true { self.keptAfterSend(typedBox, typed: earlyWords, checked: text) }
