@@ -19,11 +19,8 @@ if [[ ! -d /Applications/Xcode.app ]]; then
   echo "Redpen Voice needs Xcode (free from the Mac App Store). Install it, open it once, then run this again."; exit 1
 fi
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
-# Every check must pass before the app is built or installed (D-2668). release.sh has just run them on this same
-# commit, so it passes REDPEN_CHECKS_PASSED_AT to skip a second run; any other commit runs them again.
-if [[ "$REDPEN_CHECKS_PASSED_AT" != "$(git rev-parse HEAD)" ]] || ! git diff --quiet HEAD; then
-  ./check.sh || exit 1
-fi
+# Every check must pass before the app is built, signed or installed (D-2668).
+./check.sh
 # Better summary on this Mac (D-1010) runs on Apple's MLX, whose GPU code is compiled with Xcode's Metal Toolchain,
 # a separate download from Apple since Xcode 26.
 if ! xcrun metal --version >/dev/null 2>&1; then
