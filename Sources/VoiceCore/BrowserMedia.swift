@@ -437,5 +437,7 @@ public enum BrowserMedia {
     }
 
     /// True when the sound comes from Chrome: its helper processes live inside Google Chrome.app.
-    public static func isChrome(path: String) -> Bool { path.contains("/Google Chrome.app/") }
+    public static func isChrome(path: String) -> Bool {
+        path.contains("/Google Chrome.app/") || path.contains("/Google Chrome.app.bundle/")
+    }
 }

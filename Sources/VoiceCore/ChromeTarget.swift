@@ -23,6 +23,20 @@ public struct ChromeTarget: Equatable {
 
     public var identity: Identity { Identity(pid: pid, started: started) }
 
+    public static let mainExecutableSuffix = "/Contents/MacOS/Google Chrome"
+
+    /// macOS can move a running browser into a code-sign clone while Chrome waits to restart after an update.
+    /// A harness using an explicit suffix only matches its own browser executable.
+    public static func matchesBrowserProcess(path: String, bundleIdentifier: String? = nil,
+                                             executableURLPath: String? = nil, suffix: String? = nil) -> Bool {
+        if let suffix { return path.hasSuffix(suffix) }
+        guard path.hasSuffix(mainExecutableSuffix) else { return false }
+        if path.hasSuffix("/Google Chrome.app" + mainExecutableSuffix)
+            || path.hasSuffix("/Google Chrome.app.bundle" + mainExecutableSuffix) { return true }
+        return bundleIdentifier == BrowserMedia.chromeBundleID
+            && executableURLPath?.hasSuffix(mainExecutableSuffix) != false
+    }
+
     /// Launch arguments that could not be read count as automated, so a Chrome that can be read ranks ahead.
     public static func isAutomated(arguments: [String]?) -> Bool {
         guard let arguments else { return true }

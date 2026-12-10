@@ -2,8 +2,6 @@ import AppKit
 import VoiceCore
 
 enum ChromeProcesses {
-    static let executableSuffix = "/Google Chrome.app/Contents/MacOS/Google Chrome"
-
     private static let lock = NSLock()
     private static var last: ChromeTarget?
 
@@ -33,7 +31,7 @@ enum ChromeProcesses {
         return ChromeTarget.arguments(procargs: Array(bytes.prefix(size)))
     }
 
-    static func candidates(playerPIDs: [pid_t], suffix: String = executableSuffix) -> [ChromeTarget] {
+    static func candidates(playerPIDs: [pid_t], suffix: String? = nil) -> [ChromeTarget] {
         let capacity = Int(proc_listallpids(nil, 0)) + 64
         var pids = [pid_t](repeating: 0, count: capacity)
         let count = proc_listallpids(&pids, Int32(capacity * MemoryLayout<pid_t>.size))
@@ -47,12 +45,17 @@ enum ChromeProcesses {
         }
         var path = [CChar](repeating: 0, count: 4096)
         return pids.prefix(Int(count)).compactMap { pid in
-            guard proc_pidpath(pid, &path, UInt32(path.count)) > 0, String(cString: path).hasSuffix(suffix),
+            guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return nil }
+            let executable = String(cString: path)
+            guard executable.hasSuffix(suffix ?? ChromeTarget.mainExecutableSuffix),
                   let process = info(pid) else { return nil }
+            let app = NSRunningApplication(processIdentifier: pid)
+            guard ChromeTarget.matchesBrowserProcess(path: executable, bundleIdentifier: app?.bundleIdentifier,
+                                                     executableURLPath: app?.executableURL?.path, suffix: suffix) else { return nil }
             let started = process.pbi_start_tvsec * 1_000_000 + process.pbi_start_tvusec
             return ChromeTarget(pid: pid, ownsSound: ancestors.contains(pid), wasLast: last?.pid == pid && last?.started == started,
                                 automated: ChromeTarget.isAutomated(arguments: arguments(pid)),
-                                regular: NSRunningApplication(processIdentifier: pid)?.activationPolicy == .regular, started: started)
+                                regular: app?.activationPolicy == .regular, started: started)
         }
     }
 
@@ -62,14 +65,27 @@ enum ChromeProcesses {
         private let resuming: Bool
         private let tokens: [String]
         private let playerPIDs: () -> [pid_t]
+        private let findCandidates: ([pid_t]) -> [ChromeTarget]
+        private let note: (String) -> Void
+
         /// `tokens` are the pause asks a release undoes, its own first. A pause passes none.
-        init(resuming: Bool, tokens: [String] = [], playerPIDs: @escaping () -> [pid_t]) {
+        init(resuming: Bool, tokens: [String] = [],
+             findCandidates: @escaping ([pid_t]) -> [ChromeTarget] = { ChromeProcesses.candidates(playerPIDs: $0) },
+             note: @escaping (String) -> Void = Log.note, playerPIDs: @escaping () -> [pid_t]) {
             self.resuming = resuming
             self.tokens = tokens
             self.playerPIDs = playerPIDs
+            self.findCandidates = findCandidates
+            self.note = note
         }
+
         lazy var target: ChromeTarget? = {
-            let candidates = ChromeProcesses.candidates(playerPIDs: playerPIDs())
+            let players = playerPIDs()
+            let candidates = findCandidates(players)
+            if candidates.isEmpty {
+                note("media browser target: chromes=0 resuming=\(resuming ? 1 : 0) players=\(players.count)")
+                return nil
+            }
             let sentTo = resuming ? ChromeProcesses.sentTo(tokens) : []
             let choice = ChromeTarget.choose(candidates, resuming: resuming, sentTo: sentTo)
             if candidates.count > 1, let choice {
@@ -81,7 +97,7 @@ enum ChromeProcesses {
                 else if !choice.automated { reason = "nonautomated" }
                 else if choice.regular { reason = "regular" }
                 else { reason = "oldest" }
-                Log.note("media browser target: chromes=\(candidates.count) automated=\(candidates.filter(\.automated).count) chosen=\(reason)")
+                note("media browser target: chromes=\(candidates.count) automated=\(candidates.filter(\.automated).count) chosen=\(reason)")
             }
             return choice
         }()

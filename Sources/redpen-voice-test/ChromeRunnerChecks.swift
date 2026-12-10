@@ -140,7 +140,51 @@ func chromeRunnerChecks(_ check: (String, Bool, String) -> Void) {
     r = discover()
     c("invalidDiscoveryResult", r.output.isEmpty && lines.contains("?5:-1700"))
 
+    let installed = "/Applications/Google Chrome.app"
+    let staged = "/private/var/folders/ab/cdef123456/T/com.google.Chrome.code_sign_clone/code_sign_clone.AbCdEf/Google Chrome.app.bundle"
+    let main = "/Contents/MacOS/Google Chrome"
+    let helper = "/Contents/Frameworks/Google Chrome Framework.framework/Versions/142/Helpers/Google Chrome Helper (Aperitif).app/Contents/MacOS/Google Chrome Helper (Aperitif)"
+    let chromeID = BrowserMedia.chromeBundleID
+    c("installedRoutesToChrome", BrowserMedia.isChrome(path: installed + main) && BrowserMedia.isChrome(path: installed + helper))
+    c("stagedBrowserRoutesToChrome", BrowserMedia.isChrome(path: staged + main))
+    c("stagedHelperRoutesToChrome", BrowserMedia.isChrome(path: staged + helper))
+    c("installedBrowserWithoutAppMetadata", ChromeTarget.matchesBrowserProcess(path: installed + main))
+    c("stagedBrowserWithoutAppMetadata", ChromeTarget.matchesBrowserProcess(path: staged + main))
+    c("stagedBrowserWithInstalledAppMetadata", ChromeTarget.matchesBrowserProcess(path: staged + main,
+        bundleIdentifier: chromeID, executableURLPath: installed + main))
+    for bundle in [installed, staged] {
+        c("helperIsNotBrowser." + (bundle == installed ? "installed" : "staged"),
+            !ChromeTarget.matchesBrowserProcess(path: bundle + helper, bundleIdentifier: chromeID, executableURLPath: installed + main))
+    }
+    let renamed = "/private/var/folders/ab/cdef123456/T/Renamed Staging Bundle" + main
+    c("renamedStageWithBundleID", ChromeTarget.matchesBrowserProcess(path: renamed, bundleIdentifier: chromeID))
+    c("renamedStageWithInstalledAppMetadata", ChromeTarget.matchesBrowserProcess(path: renamed,
+        bundleIdentifier: chromeID, executableURLPath: installed + main))
+    c("renamedStageWithWrongOrMissingBundleID", !ChromeTarget.matchesBrowserProcess(path: renamed)
+        && !ChromeTarget.matchesBrowserProcess(path: renamed, bundleIdentifier: "com.google.Chrome.beta", executableURLPath: installed + main))
+    let testingSuffix = "/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+    c("explicitSuffixMatchesOnlyTheHarness", ChromeTarget.matchesBrowserProcess(path: "/tmp" + testingSuffix, suffix: testingSuffix)
+        && !ChromeTarget.matchesBrowserProcess(path: installed + main, bundleIdentifier: chromeID, suffix: testingSuffix)
+        && !ChromeTarget.matchesBrowserProcess(path: staged + main, bundleIdentifier: chromeID, suffix: testingSuffix))
+    c("explicitStockSuffixDoesNotWiden", ChromeTarget.matchesBrowserProcess(path: installed + main, suffix: "/Google Chrome.app" + main)
+        && !ChromeTarget.matchesBrowserProcess(path: staged + main, bundleIdentifier: chromeID, suffix: "/Google Chrome.app" + main))
+    for name in ["Google Chrome for Testing", "Google Chrome Beta", "Google Chrome Canary", "Music", "Safari"] {
+        let path = "/Applications/\(name).app/Contents/MacOS/\(name)"
+        c("otherApp." + name, !BrowserMedia.isChrome(path: path) && !ChromeTarget.matchesBrowserProcess(path: path))
+    }
+    for process in ["chrome_crashpad_handler", "GoogleUpdater"] {
+        let path = staged + "/Contents/MacOS/" + process
+        c("notMainExecutable." + process,
+            !ChromeTarget.matchesBrowserProcess(path: path, bundleIdentifier: chromeID, executableURLPath: installed + main))
+    }
+
     let real = ChromeTarget(pid: 10, ownsSound: false, wasLast: false, automated: false, regular: true, started: 1)
+    let stagedHeadless = [staged + main].filter { ChromeTarget.matchesBrowserProcess(path: $0) }.map { executable in
+        ChromeTarget(pid: 15, ownsSound: false, wasLast: false,
+                     automated: ChromeTarget.isAutomated(arguments: [executable, "--headless=new"]), regular: true, started: 0)
+    }
+    c("stagedAutomationStillRanksBehindRegularChrome", stagedHeadless.first?.automated == true
+        && ChromeTarget.choose(stagedHeadless + [real], resuming: false) == real)
     func automated(sound: Bool = false, last: Bool = false) -> ChromeTarget {
         ChromeTarget(pid: 11, ownsSound: sound, wasLast: last, automated: true, regular: false, started: 2)
     }

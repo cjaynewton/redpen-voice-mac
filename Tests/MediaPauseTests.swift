@@ -1,7 +1,26 @@
 import XCTest
 import VoiceCore
 
+@testable import RedpenVoice
+
 final class MediaPauseTests: XCTestCase {
+    func testChromeSelectionLogsZeroCandidatesOnceForPauseAndResume() {
+        let players: [pid_t] = [42, 56]
+        for resuming in [false, true] {
+            var searches = [[pid_t]]()
+            var notes = [String]()
+            let selection = ChromeProcesses.Selection(resuming: resuming, findCandidates: {
+                searches.append($0)
+                return []
+            }, note: { notes.append($0) }, playerPIDs: { players })
+
+            XCTAssertNil(selection.target)
+            XCTAssertNil(selection.target)
+            XCTAssertEqual(searches, [players])
+            XCTAssertEqual(notes, ["media browser target: chromes=0 resuming=\(resuming ? 1 : 0) players=2"])
+        }
+    }
+
     func testRestartReleasesPauseAndBlocksEveryResumePath() {
         var pause = MediaPauseOwnership()
         pause.hold()
