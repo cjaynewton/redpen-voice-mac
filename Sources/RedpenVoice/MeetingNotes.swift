@@ -125,21 +125,30 @@ enum MeetingNotes {
     static func read(_ h: FileHandle, from offset: Int, count: Int) throws -> [Float] {
         try h.seek(toOffset: UInt64(offset * 2))
         guard let d = try h.read(upToCount: count * 2), !d.isEmpty else { return [] }
+        guard d.count.isMultiple(of: 2) else { throw CocoaError(.fileReadCorruptFile) }
         return d.withUnsafeBytes { raw in raw.bindMemory(to: Int16.self).map { Float(Int16(littleEndian: $0)) / 32768 } }
+    }
+
+    /// A stopped write can leave half of the last sample. Keep every complete sample.
+    /// A nonempty track with no complete sample cannot be treated as recorded silence.
+    private static func sampleCount(_ h: FileHandle) throws -> Int {
+        let bytes = try h.seekToEnd()
+        guard bytes != 1, let count = Int(exactly: bytes) else { throw CocoaError(.fileReadCorruptFile) }
+        return MeetingManifest.samples(bytes: count)
     }
 
     /// One track as timed lines, in seconds from the meeting's start. `done` hears seconds finished.
     static func transcribe(_ track: URL, offset: Double, engine: Transcriber, config: Config, limit: Double? = nil, done: (Double) -> Void) async throws -> (lines: [MeetingSegment], peak: Float) {
-        guard let h = try? FileHandle(forReadingFrom: track) else { return ([], 0) }
+        let h = try FileHandle(forReadingFrom: track)
         defer { try? h.close() }
         let rate = MeetingManifest.rate
-        let saved = MeetingManifest.samples(bytes: Int((try? h.seekToEnd()) ?? 0))
+        let saved = try sampleCount(h)
         let total = limit.map { min(saved, max(0, Int($0 * Double(rate)))) } ?? saved
         let piece = Int(pieceSeconds * Double(rate)), search = Int(searchSeconds * Double(rate))
         var at = 0, out: [MeetingSegment] = [], loudest: Float = 0
         while at < total {
             let chunk = try read(h, from: at, count: min(total - at, piece + search))
-            guard !chunk.isEmpty else { break }
+            guard !chunk.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
             let end = at + chunk.count >= total ? chunk.count : Meeting.cutPoint(chunk, target: piece, search: search)
             let audio = Array(chunk[0..<max(1, end)])
             // A stretch where nothing at all was heard (a muted mic, a silent call) is skipped: no engine time, and
@@ -178,6 +187,7 @@ enum MeetingNotes {
             let file = try AVAudioFile(forWriting: temp, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
             let h = try FileHandle(forReadingFrom: track)
             defer { try? h.close() }
+            let saved = try sampleCount(h)
             let step = Int(rate) * 30
             guard offset.isFinite, abs(offset * rate) < Double(Int.max) else { throw CocoaError(.fileReadCorruptFile) }
             let shift = Int((offset * rate).rounded())
@@ -194,10 +204,10 @@ enum MeetingNotes {
                 try append([Float](repeating: 0, count: n)); padding -= n
             }
             var at = max(0, -shift)
-            let total = limit.map { max(0, Int($0 * rate)) } ?? Int.max
+            let total = limit.map { min(saved, max(0, Int($0 * rate))) } ?? saved
             while at < total {
                 let s = try read(h, from: at, count: min(step, total - at))
-                if s.isEmpty { break }
+                guard !s.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
                 try append(s)
                 at += s.count
             }
@@ -233,7 +243,10 @@ enum MeetingNotes {
         }
         if let saved = manifest.notesFile, fm.fileExists(atPath: saved) {
             file = URL(fileURLWithPath: saved)
-            transcript = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+            transcript = try String(contentsOf: file, encoding: .utf8)
+            let said = Meeting.said(Meeting.transcript(inFile: transcript))
+            result.others = said.filter { $0.speaker == Speaker.others.rawValue }.count
+            result.me = said.count - result.others
             Log.note("meeting: notes already saved, finishing the audio and summary")
         } else {
             let total = max(1, meSecs + othersSecs)
@@ -296,7 +309,12 @@ enum MeetingNotes {
             }
         }
         var summaryNote = "skipped", claudeFailed: String?, wrote = false, saveFailed = false
-        if summarize, !transcript.contains("\n## Summary\n") {
+        if summarize, transcript.contains("\n## Summary\n") {
+            let page = AfterCallPage.read(transcript)
+            // A recovered basic summary is as eligible for an upgrade as a freshly written one.
+            if page.basic || page.noSummary != nil { summaryNote = "saved" }
+            else if page.byline?.hasPrefix("Written by Claude (your account)") == true { summaryNote = "claude" }
+        } else if summarize {
             // Above the transcript, where it's read first (D-956); the transcript was saved on its own already.
             let who = await writer()
             let r = await Self.summarize(file, writer: who) { p, w in Task { @MainActor in progress(p, w) } }

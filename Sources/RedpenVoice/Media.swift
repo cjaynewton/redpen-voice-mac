@@ -74,7 +74,7 @@ enum Media {
             if chromeOnly { done(nil, nil); return nil }
             pressPlayPause(); done(.key, nil); return nil
         }
-        return pauseBrowser(owner: owner, stillPaused: stillPaused, needsPause: needsPause,
+        return pauseBrowser(owner: owner, players: players, stillPaused: stillPaused, needsPause: needsPause,
                             done: done)
     }
 
@@ -82,7 +82,7 @@ enum Media {
     /// confirmed pauses, and adopt still-paused elements before sealing their old owners.
     /// `done` gets a hold only when a pause was confirmed or taken over. An ask that paused nothing hands back
     /// nil: no hold, so the next press starts fresh. One summary line is logged per ask, with measured times.
-    static func pauseBrowser(owner: Int, requestedAt: TimeInterval? = nil, candidates: [Int] = [], inheritedTokens: [String] = [],
+    static func pauseBrowser(owner: Int, players: [Player], requestedAt: TimeInterval? = nil, candidates: [Int] = [], inheritedTokens: [String] = [],
                              inheritedTabs: Set<Int> = [], budget: MediaPauseBudget = .heard,
                              stillPaused: @escaping () -> Bool,
                              needsPause: @escaping () -> Bool,
@@ -96,6 +96,7 @@ enum Media {
         // The press, on the page's clock. A page script refuses to act once its ask's time is up.
         let epochEntered = epochStart - (began - entered) * 1000
         let deadline = Deadline(entered + budget.total)
+        let selection = ChromeProcesses.Selection(resuming: false) { players.map(\.pid) }
         let operation = BrowserPauseOperation(token: token, owner: owner, preferredTab: recentTab, candidates: candidates, inheritedTokens: inheritedTokens, inheritedTabs: inheritedTabs, entered: entered, budget: budget, now: { ProcessInfo.processInfo.systemUptime }) { action, limit, reply in
             chrome.async {
                 // Queue time is inside the transaction budget. Recheck on the owning queue immediately before launch.
@@ -106,35 +107,37 @@ enum Media {
                     Log.note("media browser action: owner=\(owner) reason=not_dispatched allowed=\(allowed ? 1 : 0) permit_created=\(permitCreated ? 1 : 0)")
                     DispatchQueue.main.async { reply(.unsent) }; return
                 }
-                let args: [String]
-                let journal: URL?
-                let script: String
                 let remaining = deadline.uptime - ProcessInfo.processInfo.systemUptime
                 guard remaining > 0 else {
                     Log.note("media browser action: owner=\(owner) reason=deadline_before_dispatch")
                     DispatchQueue.main.async { reply(.timeout) }; return
                 }
                 let expires = epochEntered + (deadline.uptime - entered) * 1000
-                switch action {
-                case .discover(let excluded):
-                    let file = FileManager.default.temporaryDirectory.appendingPathComponent("redpen-pause-" + token)
-                    guard FileManager.default.createFile(atPath: file.path, contents: Data(), attributes: [.posixPermissions: 0o600]) else {
-                        DispatchQueue.main.async { reply(.failed) }; return
+                // Chosen only once something will be sent, so a refused dispatch scans no processes.
+                let target = selection.target
+                // Written down whatever comes back: a pause that times out can still land, and its release
+                // must reach this same Chrome.
+                if let target { ChromeProcesses.sent(token: token, to: target) }
+                let r = runAction(target, limit: min(limit, remaining), until: deadline) { session, ask in
+                    func permitted() -> Bool {
+                        ask.remaining > 0 && (try? Data(contentsOf: permit)) == Data("1".utf8)
                     }
-                    journal = file; script = BrowserMedia.discoveryRunner
-                    args = [BrowserMedia.directPauseScript(token: token, document: BrowserMedia.token(), expires: expires,
-                                                          started: epochStart, inheriting: inheritedTokens), file.path, permit.path, "0"] + excluded.map(String.init)
-                case .pause(let id, let document, let retry):
-                    journal = nil; script = BrowserMedia.actionRunner
-                    let js = retry ? BrowserMedia.pauseScript(token: token, document: document, expires: expires, inheriting: inheritedTokens)
-                        : BrowserMedia.directPauseScript(token: token, document: document, expires: expires, started: epochStart, inheriting: inheritedTokens)
-                    args = ["page", String(id), js]
+                    switch action {
+                    case .discover(let excluded):
+                        let js = BrowserMedia.directPauseScript(token: token, document: BrowserMedia.token(), expires: expires,
+                                                               started: epochStart, inheriting: inheritedTokens)
+                        return ChromeRunner.discover(js: js, excluded: Set(excluded), session: session,
+                                                     permitted: permitted, hasTime: { ask.canSend },
+                                                     journal: ask.record)
+                    case .pause(let id, let document, let retry):
+                        let js = retry ? BrowserMedia.pauseScript(token: token, document: document, expires: expires, inheriting: inheritedTokens)
+                            : BrowserMedia.directPauseScript(token: token, document: document, expires: expires, started: epochStart, inheriting: inheritedTokens)
+                        return ChromeRunner.page(tab: id, js: js, session: session)
+                    }
                 }
-                defer { if let journal { try? FileManager.default.removeItem(at: journal) } }
-                let r = runAction(args, limit: min(limit, remaining), script: script, until: deadline)
-                let lines = journal.flatMap { try? String(contentsOf: $0, encoding: .utf8) }?.split(separator: "\n").map(String.init) ?? []
                 let report = BrowserActionReport(action: action, status: r.status, output: r.output,
-                                                 error: r.error, timedOut: r.timedOut, journal: lines)
+                                                 error: r.error, timedOut: r.timedOut, journal: r.journal)
+                if let target, report.reply.count > 0 { ChromeProcesses.confirmed(target) }
                 Log.note("media browser action: owner=\(owner) \(report.fields)")
                 DispatchQueue.main.async { reply(report.reply) }
             }
@@ -182,36 +185,16 @@ enum Media {
         }
     }
 
-    struct ActionOutput { let status: Int32; let output: String; let error: String; let timedOut: Bool }
-    /// The runner returns only IDs, a generated identity or a count. Errors are classified, never logged verbatim.
-    private static func runAction(_ args: [String], limit: Double, script: String = BrowserMedia.actionRunner,
-                                  until deadline: Deadline? = nil) -> ActionOutput {
-        let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        p.arguments = ["-e", script] + args
-        let out = Pipe(), err = Pipe(); p.standardOutput = out; p.standardError = err
-        let finished = DispatchSemaphore(value: 0)
-        p.terminationHandler = { _ in finished.signal() }
-        do { try p.run() } catch { return ActionOutput(status: 1, output: "", error: "", timedOut: false) }
-        // With a deadline the wait is taken in short steps, so a shortened ask stops its call on time.
+    typealias ActionOutput = ChromeAsk.Result
+
+    private static func runAction(_ target: ChromeTarget?, limit: TimeInterval, until deadline: Deadline,
+                                  work: @escaping (ChromeEvents, ChromeAsk) -> ChromeRunner.Reply) -> ActionOutput {
         let end = ProcessInfo.processInfo.systemUptime + limit
-        var exited = false
-        while !exited {
-            let left = min(end, deadline?.uptime ?? end) - ProcessInfo.processInfo.systemUptime
-            guard left > 0 else { break }
-            exited = finished.wait(timeout: .now() + (deadline == nil ? left : min(left, 0.05))) == .success
+        let ask = ChromeAsk { min(end, deadline.uptime) }
+        return ask.run {
+            guard let target else { return ChromeRunner.Reply() }
+            return work(ChromeEvents(pid: target.pid, ask: ask), ask)
         }
-        if !exited {
-            p.terminate()
-            // Reap only the interpreter, never wait for Chrome. A journalled AppleEvent may still arrive.
-            if finished.wait(timeout: .now() + 0.05) == .timedOut {
-                kill(p.processIdentifier, SIGKILL)
-                _ = finished.wait(timeout: .now() + 0.05)
-            }
-            return ActionOutput(status: 1, output: "", error: "", timedOut: true)
-        }
-        return ActionOutput(status: p.terminationStatus,
-                            output: String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "",
-                            error: String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "", timedOut: false)
     }
 
     /// Reconcile only dispatched tabs. Resume work has its own queue and a short per-action bound, so it never
@@ -230,29 +213,35 @@ enum Media {
             done(.init(requested: [], resumed: [], cleared: [], cancelled: false)); return nil
         }
         let js = BrowserMedia.resumeScript(token: token, play: play, inheriting: inheriting, sealUnseen: true)
+        let selection = ChromeProcesses.Selection(resuming: true, tokens: [token] + inheriting.reversed()) { playingApps().map(\.pid) }
+        let end = ProcessInfo.processInfo.systemUptime + BrowserResumeOperation.totalBudget
+        let deadline = Deadline(end)
+        func release(_ tab: Int, limit: TimeInterval) -> ActionOutput {
+            runAction(selection.target, limit: limit, until: deadline) { session, _ in
+                ChromeRunner.page(tab: tab, js: js, session: session)
+            }
+        }
         if wait {
             // Quit seals in the page instead of joining a worker waiting on the main queue. The pause operation
             // is stopped first by the caller. Its already-delivered pause sees the seal in either execution order.
-            let end = ProcessInfo.processInfo.systemUptime + BrowserResumeOperation.totalBudget
             var resumed: Set<Int> = [], cleared: Set<Int> = []
             var seen: Set<Int> = []
             for tab in tabs where seen.insert(tab).inserted {
                 let left = end - ProcessInfo.processInfo.systemUptime
                 guard allowed(), left > 0 else { break }
-                let output = runAction(["page", String(tab), js], limit: min(left, BrowserPauseOperation.actionBudget))
+                let output = release(tab, limit: min(left, BrowserPauseOperation.actionBudget))
                 if let count = resumeCount(output) {
                     if count > 0 { resumed.insert(tab) } else { cleared.insert(tab) }
                 }
             }
             done(.init(requested: Set(tabs), resumed: resumed, cleared: cleared, cancelled: !allowed())); return nil
         }
-        let end = ProcessInfo.processInfo.systemUptime + BrowserResumeOperation.totalBudget
         let operation = BrowserResumeOperation(tabs: tabs, now: { ProcessInfo.processInfo.systemUptime }, allowed: allowed) { tab, limit, reply in
             reconciliation.async {
                 guard DispatchQueue.main.sync(execute: allowed) else { DispatchQueue.main.async { reply(nil) }; return }
                 let left = end - ProcessInfo.processInfo.systemUptime
                 guard left > 0 else { DispatchQueue.main.async { reply(nil) }; return }
-                let output = runAction(["page", String(tab), js], limit: min(limit, left))
+                let output = release(tab, limit: min(limit, left))
                 let count = resumeCount(output)
                 DispatchQueue.main.async { reply(count) }
             }
@@ -273,27 +262,6 @@ enum Media {
     /// One Chrome run at a time, off the main thread: Chrome can take a moment to answer.
     private static let chrome = DispatchQueue(label: "redpen.media.chrome", qos: .userInitiated)
     private static let reconciliation = DispatchQueue(label: "redpen.media.reconcile", qos: .utility)
-
-    /// Runs an AppleScript through osascript with the page script as an argument, never inside the script text.
-    /// The Mac asks once whether Redpen Voice may control Chrome.
-    private static func run(_ script: String, _ args: [String], limit: Double = 2.5) -> BrowserMedia.Outcome {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        p.arguments = ["-e", script] + args
-        let out = Pipe(), err = Pipe()
-        p.standardOutput = out; p.standardError = err
-        let finished = DispatchSemaphore(value: 0)
-        p.terminationHandler = { _ in finished.signal() }
-        do { try p.run() } catch { return .failed(error.localizedDescription) }
-        if finished.wait(timeout: .now() + limit) == .timedOut {
-            p.terminate()
-            Log.note("media: Chrome took over \(limit)s, stopped asking")
-            return .failed("timed out")
-        }
-        let o = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        let e = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        return BrowserMedia.outcome(status: p.terminationStatus, output: o, error: e)
-    }
 
     /// True when this sound comes from Chrome, so its tabs can be asked what is playing.
     static func isChrome(_ player: Player) -> Bool { BrowserMedia.isChrome(path: path(player.pid)) }

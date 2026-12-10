@@ -46,23 +46,28 @@ public enum WordsLand {
         case newerPress
         /// Enter or a send was seen in the box while the words were going in.
         case sendSeen
-        /// Nothing arrived and the cursor is not in a real text box: the words wait for a click into one.
+        /// Nothing arrived. The words wait for a fresh click into a text box.
         case waitForClick
         /// Typing was tried, and the one paste where the two reads allowed it, and the box didn't confirm. The bar
         /// says to check the box, and Paste last has the words.
         case checkTheBox
     }
 
-    /// `leftNothing`: the attempt was refused before typing, or two reads show the box exactly as it was. `focus`:
-    /// what the cursor is in after the attempt. A place Accessibility can't name (an Electron app's page) gets one
-    /// try, as at release; when nothing arrives there the words wait for a click into a real text box.
-    public static func notLanded(cancelled: Bool, newer: Bool, sendSeen: Bool, leftNothing: Bool, focus: FocusKind) -> NotLanded {
+    /// `leftNothing`: the attempt was refused before typing, or two reads show the box exactly as it was.
+    public static func notLanded(cancelled: Bool, newer: Bool, sendSeen: Bool, leftNothing: Bool, focus _: FocusKind) -> NotLanded {
         if cancelled { return .discarded }
         if newer { return .newerPress }
         if sendSeen { return .sendSeen }
-        if leftNothing, focus != .text { return .waitForClick }
+        if leftNothing { return .waitForClick }
         return .checkTheBox
     }
 
-    public static let checkNote = "Didn't see it land. Check the box. ⌃⌥V has it"
+    public static let checkNote = "Check the box before adding missing words."
+
+    /// Paste last contains the entire dictation. Offer it only when the whole dictation is missing.
+    public static func recoveryNote(leftNothing: Bool, whole: Bool, copiedRemainder: Bool = false) -> String {
+        guard leftNothing else { return checkNote }
+        if whole { return "Words kept. Press ⌃⌥V to paste." }
+        return copiedRemainder ? "The end is missing. ⌘V pastes it." : "History has the missing words."
+    }
 }

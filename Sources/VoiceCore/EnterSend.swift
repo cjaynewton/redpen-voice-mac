@@ -6,11 +6,11 @@ import Foundation
 /// the checked ending came, so the last words were missing (D-965 log), and later typed again elsewhere (D-998).
 ///
 /// The rules only, no event tap: which key presses Voice holds, and when a held press goes out. Exactly one Enter goes
-/// out for each held press, when the words are in or at `cap`, whichever is first.
+/// out only after delivery or an explicit second press. Expired presses are dropped.
 public struct EnterSend: Sendable {
     /// Return, and the Enter key on a number pad or Fn+Return.
     public static let keyCodes: Set<Int> = [36, 76]
-    /// The longest a held Enter waits. Then it goes out with what's there and ⌃⌥V has the rest.
+    /// The longest a held Enter waits. Then it expires without sending.
     public static let cap: Double = 5
     /// After the words land, a moment for the app to take them in before the Enter (chat apps read their box on Enter).
     public static let settle: Double = 0.15
@@ -19,7 +19,7 @@ public struct EnterSend: Sendable {
     public static let armLength: Double = 3
     /// While the words are on their way, one arming covers the whole ending, which can keep Voice busy for seconds.
     public static let endingArmLength: Double = 20
-    /// If Voice stalls, a held Enter still goes out this long after the cap, sent by the tap itself.
+    /// If Voice stalls, the tap also expires the press on its own queue.
     public static let backstop: Double = 10
 
     /// The modifier flags, as plain bits (CGEventFlags raw values) so this stays testable without CoreGraphics.
@@ -54,7 +54,7 @@ public struct EnterSend: Sendable {
     }
 
     private var armedUntil = 0.0
-    private var waiting: (id: Int, deadline: Double, code: Int, long: Bool)?
+    private var waiting: (id: Int, deadline: Double, code: Int)?
     private var held: Set<Int> = []
     private var nextID = 0
     /// The flags of the right-hand talk keys, set when the talk keys change.
@@ -72,7 +72,9 @@ public struct EnterSend: Sendable {
 
     /// A key-down. Voice's own presses (`own`) always pass, so the Enter Voice sends is never held again.
     public mutating func keyDown(code: Int, flags: UInt64, own: Bool, repeated: Bool, now: Double) -> Decision {
-        guard !own, Self.owns(keyCode: code, flags: flags, talkKeys: talkKeys) else { return .pass }
+        guard !own else { return .pass }
+        if repeated, held.contains(code) { return .swallow }
+        guard Self.owns(keyCode: code, flags: flags, talkKeys: talkKeys) else { return .pass }
         if let w = waiting {
             held.insert(code)
             if repeated { return .swallow }
@@ -80,7 +82,7 @@ public struct EnterSend: Sendable {
         }
         guard armed(now: now), !repeated else { return .pass }
         nextID += 1
-        waiting = (nextID, now + Self.cap, code, false)
+        waiting = (nextID, now + Self.cap, code)
         held.insert(code)
         return .hold(id: nextID)
     }
@@ -91,18 +93,10 @@ public struct EnterSend: Sendable {
         return .swallow
     }
 
-    /// The words are in, the dictation can't use the press, or the cap came: the key to send (the one you pressed),
+    /// The words are in or the dictation can't use the press: the key to send (the one you pressed),
     /// exactly once for each held press.
     public mutating func release(id: Int) -> Int? {
         guard let w = waiting, w.id == id else { return nil }
-        waiting = nil
-        return w.code
-    }
-
-    /// The cap: the key to send when this press is still waiting at its deadline. A long talk's press is never sent
-    /// at its deadline; `dropAtDeadline` takes it.
-    public mutating func capReached(id: Int, now: Double) -> Int? {
-        guard let w = waiting, w.id == id, !w.long, now >= w.deadline - 0.001 else { return nil }
         waiting = nil
         return w.code
     }
@@ -111,7 +105,7 @@ public struct EnterSend: Sendable {
     /// than pressing Enter again, so if they never all go in, the press is dropped. A second Enter still sends at once.
     public mutating func waitLonger(id: Int, now: Double, for length: Double = LongTalk.enterWait) -> Bool {
         guard let w = waiting, w.id == id else { return false }
-        waiting = (w.id, now + length, w.code, true)
+        waiting = (w.id, now + length, w.code)
         return true
     }
 
@@ -124,9 +118,24 @@ public struct EnterSend: Sendable {
 
     /// A long talk's deadline: the press goes, unsent. True when it was still waiting.
     public mutating func dropAtDeadline(id: Int, now: Double) -> Bool {
-        guard let w = waiting, w.id == id, w.long, now >= w.deadline - 0.001 else { return false }
+        guard let w = waiting, w.id == id, now >= w.deadline - 0.001 else { return false }
         waiting = nil
         return true
+    }
+
+    public static func wordsAtCaret(_ words: String, text: String, caret: NSRange) -> Bool {
+        guard caret.length == 0, let location = Range(caret, in: text)?.lowerBound else { return false }
+        let before = BoxText.normalized(String(text[..<location]))
+        let next = location < text.endIndex ? text[location] : nil
+        // Whole dictations can be fitted mid-sentence; live pieces retain their original case.
+        let fitted = Fit.text(words, before: "x ", after: next, keep: [])
+        let candidates = [BoxText.normalized(words), BoxText.normalized(fitted)]
+        for candidate in candidates where !candidate.isEmpty && before.hasSuffix(candidate) {
+            guard let first = candidate.first else { continue }
+            let preceding = before.dropLast(candidate.count).last
+            if !(first.isLetter || first.isNumber) || preceding.map({ !$0.isLetter && !$0.isNumber }) != false { return true }
+        }
+        return false
     }
 
     /// The bar while a held Enter waits.

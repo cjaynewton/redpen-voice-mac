@@ -1,5 +1,27 @@
 import Foundation
 
+/// A live edit can use only the target verified at the start of the press. Leaving it ends live edits for that press.
+public enum LiveFocusLock: Equatable {
+    case noBox, atStart, leftBox
+
+    public init(hasStartBox: Bool) { self = hasStartBox ? .atStart : .noBox }
+
+    public mutating func leave() {
+        if self == .atStart { self = .leftBox }
+    }
+
+    public mutating func allowsTyping(sameFocus: @autoclosure () -> Bool) -> Bool {
+        guard self == .atStart else { return false }
+        if !sameFocus() { leave() }
+        return self == .atStart
+    }
+
+    public static func matches(sameApp: Bool, sameWindow: @autoclosure () -> Bool, sameElement: Bool,
+                               sameConversation: @autoclosure () -> Bool) -> Bool {
+        sameApp && sameElement && sameWindow() && sameConversation()
+    }
+}
+
 /// Hardware times and NSEvent timestamps share the system-uptime clock. No input is posted here.
 public enum DraftSafety {
     public enum Failure: String, Hashable {

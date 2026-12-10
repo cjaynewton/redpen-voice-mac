@@ -10,7 +10,11 @@ enum FileAudio {
             throw NSError(domain: "RedpenVoice", code: 10, userInfo: [NSLocalizedDescriptionKey: "No sound in that file"])
         }
         let out = FileManager.default.temporaryDirectory.appendingPathComponent("redpen-voice-\(UUID().uuidString).m4a")
-        try await export.export(to: out, as: .m4a)
+        do { try await export.export(to: out, as: .m4a) }
+        catch {
+            try? FileManager.default.removeItem(at: out)
+            throw error
+        }
         return out
     }
 }

@@ -150,11 +150,13 @@ final class SettingsModel: ObservableObject {
 }
 
 @MainActor
-final class SettingsWindow {
+final class SettingsWindow: NSObject, NSWindowDelegate {
     static var requestedSection: String?
     private var window: NSWindow?
     let model: SettingsModel
     init(model: SettingsModel) { self.model = model }
+
+    func windowWillClose(_ notification: Notification) { model.stopListening() }
 
     func show() {
         let requested = Self.requestedSection
@@ -165,7 +167,7 @@ final class SettingsWindow {
             w.title = "Redpen Voice"
             w.contentView = NSHostingView(rootView: SettingsView(model: model, initialSection: requested ?? "General").buttonBorderShape(.roundedRectangle(radius: 4)))
             w.contentMinSize = NSSize(width: 820, height: 500)
-            w.center(); w.isReleasedWhenClosed = false
+            w.center(); w.isReleasedWhenClosed = false; w.delegate = self
             window = w
             model.close = { [weak w] in w?.close() }
         }
@@ -264,7 +266,7 @@ struct SettingsView: View {
             row("Open at login") { Toggle("", isOn: $model.openAtLogin).labelsHidden().toggleStyle(.switch).tint(Ink.red) }
             row("Click at start and stop") { Toggle("", isOn: $model.config.sounds).labelsHidden().toggleStyle(.switch).tint(Ink.red) }
             heading("Your history")
-            row("Keep dictations", model.config.historyKeep == "none" ? "Nothing is kept." : model.config.historyKeep == "week" ? "The last week, up to 2,000 dictations." : "The last 2,000 dictations, on this Mac.") {
+            row("Keep dictations", model.config.historyKeep == "none" ? "Nothing is kept." : model.config.historyKeep == "week" ? "The last week, up to 2,000 dictations." : "The last 2,000 here. Older ones are saved in an archive on this Mac.") {
                 Button("History settings…") { model.showHistory() }
             }
             typingRow

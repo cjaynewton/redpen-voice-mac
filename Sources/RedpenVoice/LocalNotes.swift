@@ -57,15 +57,25 @@ enum LocalNotes {
     static func answer(_ transcript: String, limit: TimeInterval = 600) -> (ok: Bool, text: String) {
         guard let w = writer else { return (false, "This Mac doesn't have enough memory for a writer of its own.") }
         guard let folder = folder(w) else { return (false, "Download \(w.name) in Settings first, under Meeting notes.") }
+        return run(w, limit: limit) {
+            try await write(prompt: BetterSummary.prompt, input: transcript, folder: folder)
+        }
+    }
+
+    static func run(_ w: LocalWriter, limit: TimeInterval,
+                    operation: @escaping @Sendable () async throws -> Written) -> (ok: Bool, text: String) {
         let free = lock.withLock { if writing { return false }; writing = true; return true }
         guard free else { return (false, "A summary is already being written on this Mac. Try again when it's done.") }
-        defer { lock.withLock { writing = false } }
         final class Box: @unchecked Sendable { var result: Result<Written, Error>? }
         let box = Box(), done = DispatchSemaphore(value: 0)
         let task = Task.detached {
-            do { box.result = .success(try await write(prompt: BetterSummary.prompt, input: transcript, folder: folder)) }
+            // A timeout returns to the caller while a non-cancellable load can still own the model.
+            defer {
+                lock.withLock { writing = false }
+                done.signal()
+            }
+            do { box.result = .success(try await operation()) }
             catch { box.result = .failure(error) }
-            done.signal()
         }
         if done.wait(timeout: .now() + limit) == .timedOut {
             task.cancel()
@@ -116,11 +126,13 @@ enum LocalNotes {
     private static func load(prompt: String, input: String, folder: URL, maxTokens: Int) async throws -> Written {
         let t0 = Date()
         let container = try await LLMModelFactory.shared.loadContainer(from: folder, using: TokenizersLoader())
+        try Task.checkCancellation()
         let loaded = Date().timeIntervalSince(t0)
         // The CLI helpers get the transcript on stdin; here it follows the rules in the same message, as Gemini's does.
         let message = prompt + "\n\n<stdin>\n" + input + "\n</stdin>"
         let user = UserInput(chat: [.user(message)], additionalContext: ["enable_thinking": false])
         let lm = try await container.prepare(input: user)
+        try Task.checkCancellation()
         let promptTokens = lm.text.tokens.size
         guard promptTokens <= maxPromptTokens else { throw Failure.tooLong }
         let t1 = Date()

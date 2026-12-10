@@ -25,6 +25,11 @@ public enum Fit {
         if before.last?.isNewline == true { return false }
         guard let last = before.last(where: { !$0.isWhitespace }) else { return false }
         if last.isNewline { return false }
+        if "\"'”’»".contains(last) {
+            let trimmed = before.reversed().drop(while: { $0.isWhitespace })
+            let inside = trimmed.drop(while: { "\"'”’»".contains($0) })
+            if let punctuation = inside.first, ".!?…".contains(punctuation) { return false }
+        }
         return !".!?…:".contains(last)
     }
 

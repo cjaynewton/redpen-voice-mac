@@ -12,7 +12,7 @@ final class MeetingBar: NSObject {
 
     /// `offer`: notes saved, with a button for a better summary from this helper ("claude", "chatgpt", "gemini",
     /// "cursor", "command" or "mac"; D-956, D-1010, D-1012). `busy`: waiting on it.
-    enum Mode: Equatable { case recording, writing(Int, String), done(String, Bool), offer(String), busy(String) }
+    enum Mode: Equatable { case recording, writing(Int, String), done(String, Bool), offer(String, URL), busy(String) }
 
     var source: () -> Now? = { nil }
     /// True while a dictation is on screen: the bar steps aside.
@@ -23,7 +23,7 @@ final class MeetingBar: NSObject {
     var liveWordsOn: () -> Bool = { false }
     var onAllow: () -> Void = {}
     /// Better summary clicked, with the helper the button named.
-    var onBetter: (String) -> Void = { _ in }
+    var onBetter: (String, URL) -> Void = { _, _ in }
 
     private let panel: Panel
     private let box = NSView()
@@ -159,8 +159,8 @@ final class MeetingBar: NSObject {
     }
 
     /// "Notes saved" with the offer of a better summary from `helper`; it goes after a minute untouched.
-    func offer(_ helper: String) {
-        mode = .offer(helper)
+    func offer(_ helper: String, file: URL) {
+        mode = .offer(helper, file)
         start()
         let w = DispatchWorkItem { [weak self] in if case .offer = self?.mode { self?.hide() } }
         hideWork?.cancel()
@@ -275,7 +275,7 @@ final class MeetingBar: NSObject {
             if ok { tick.sizeToFit(); put(tick, ceil(tick.frame.width), 18, gap: 8) }
             message.stringValue = text
             label(message, gap: 16)
-        case .offer(let helper):
+        case .offer(let helper, _):
             tick.sizeToFit(); put(tick, ceil(tick.frame.width), 18, gap: 8)
             message.stringValue = "Notes saved"
             label(message, gap: 14)
@@ -330,7 +330,7 @@ final class MeetingBar: NSObject {
     @objc private func pauseTapped() { onPause() }
     @objc private func liveWordsTapped() { onLiveWords() }
     @objc private func allowTapped() { onAllow() }
-    @objc private func betterTapped() { if case .offer(let h) = mode { onBetter(h) } }
+    @objc private func betterTapped() { if case .offer(let h, let file) = mode { onBetter(h, file) } }
     @objc private func notNowTapped() { hide() }
 
     /// Five small bars that move with the sound; flat and grey when there is none to show.
@@ -364,9 +364,9 @@ final class MeetingBar: NSObject {
             ("folded", .recording, Now(recorded: 754, paused: false, me: 0.6, others: 0.4, noSound: false), true),
             ("writing", .writing(40, "Writing notes…"), nil, false),
             ("saved", .done("Notes saved", true), nil, false),
-            ("offer", .offer("claude"), nil, false),
+            ("offer", .offer("claude", folder), nil, false),
             ("busy", .busy("Asking Claude for a better summary…"), nil, false),
-            ("offer-mac", .offer(BetterSummary.onMac), nil, false),
+            ("offer-mac", .offer(BetterSummary.onMac, folder), nil, false),
             ("busy-mac", .busy("Writing a better summary on this Mac…"), nil, false),
         ]
         var i = 0

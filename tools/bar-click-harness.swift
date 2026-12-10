@@ -12,6 +12,7 @@
         let quietAt = Date()
         lazy var input = DraftInput(since: startedUptime)
         var hardwareSample: DraftSafety.HardwareSample?
+        var leftStartBox = false
         var clickPaused = false, checksStopped = false
         var stopWhy: TalkingWords.Stop?
         var reportedFailures: Set<DraftSafety.Failure> = []

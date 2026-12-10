@@ -53,11 +53,23 @@ public struct PasteEvidence {
             if let range, range.location >= 0, range.length >= 0, range.location <= before.utf16.count,
                range.length <= before.utf16.count - range.location {
                 let expected = (before as NSString).replacingCharacters(in: range, with: text)
-                return (value == expected || (loose && BoxText.same(expected, value))) && (value != before || cursorMoved)
+                guard value != before || cursorMoved else { return false }
+                if value == expected { return true }
+                guard loose else { return false }
+                if text.contains(where: \.isNewline) {
+                    // Editors can normalize spaces or line endings, but a missing paragraph
+                    // break is a different formatted result. Compare corresponding lines.
+                    func lines(_ box: String) -> [String] {
+                        box.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+                            .map { BoxText.normalized(String($0)) }
+                    }
+                    return lines(expected) == lines(value)
+                }
+                return BoxText.same(expected, value)
             }
             return value != before && value.contains(text)
         }
-        return cursorMoved
+        return cursorMoved && !text.contains(where: \.isNewline)
     }
 }
 

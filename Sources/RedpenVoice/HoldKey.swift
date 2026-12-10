@@ -16,9 +16,10 @@ final class HoldKey {
         didSet { draftInputMonitor.configure(keys.map(\.code)) }
     }
     var doubleTap = true
-    var onDown: () -> Bool = { false }
+    var onDown: (TimeInterval) -> Bool = { _ in false }
     var canBegin: () -> Bool = { true }
-    var onUp: () -> Void = {}
+    var onBlocked: () -> Void = {}
+    var onUp: (TimeInterval) -> Void = { _ in }
     var onCancel: (TalkKeyState.CancelReason) -> Void = { _ in }
     var onConfirm: () -> Void = {}
     var onPendingTap: (Double) -> Void = { _ in }
@@ -48,10 +49,11 @@ final class HoldKey {
     func trackDraft(since: Double) -> DraftInput { draftInputMonitor.track(since: since) }
     /// Mouse entry for the talking bar, sharing the existing start/confirm/finish callbacks.
     func startFromBar() {
-        guard canBegin(), state.startFromControl(at: ProcessInfo.processInfo.systemUptime) else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard canBegin(), state.startFromControl(at: now) else { return }
         pendingWork?.cancel(); holdWork?.cancel()
         gestureID = StartTrace.nextGesture(); captureID = gestureID
-        guard onDown() else { discard(); return }
+        guard onDown(now) else { discard(); return }
         onConfirm(); onHandsFree(); updateReleaseTimer()
     }
 
@@ -202,7 +204,7 @@ final class HoldKey {
             Log.note("ending stop event: event_ms=\(Log.ms(e.timestamp)) handler_ms=\(Log.ms(ProcessInfo.processInfo.systemUptime))")
             StartTrace.note(.stopEvent, gesture: gestureID, capture: captureID, eventAt: e.timestamp)
         }
-        apply(action)
+        apply(action, at: e.timestamp)
         if down, action == .begin || action == .resume {
             let id = gestureID
             let work = DispatchWorkItem { [weak self] in
@@ -220,7 +222,7 @@ final class HoldKey {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
                 guard let self, self.inputSequence == sequence,
                       !CGEventSource.keyState(.hidSystemState, key: CGKeyCode(code)) else { return }
-                self.apply(self.state.recoverReleasedDown(key: code, eventAt: eventAt))
+                self.apply(self.state.recoverReleasedDown(key: code, eventAt: eventAt), at: eventAt)
             }
         }
     }
@@ -252,12 +254,13 @@ final class HoldKey {
         RunLoop.main.add(timer, forMode: .common)
     }
 
-    private func apply(_ action: TalkKeyState.Action?) {
+    private func apply(_ action: TalkKeyState.Action?, at timestamp: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         defer { updateReleaseTimer() }
         switch action {
+        case .blocked: onBlocked()
         case .begin:
             pendingWork?.cancel()
-            if !onDown() { state.rejectBegin() }
+            if !onDown(timestamp) { state.rejectBegin() }
             else if state.confirmed { onConfirm() }
         case .resume:
             pendingWork?.cancel()
@@ -276,7 +279,7 @@ final class HoldKey {
         case .confirmHold:
             StartTrace.note(.confirmedHold, gesture: gestureID, capture: captureID)
             onConfirm()
-        case .end: onUp()
+        case .end: onUp(timestamp)
         case .cancel:
             pendingWork?.cancel(); holdWork?.cancel()
             StartTrace.note(.cancelled, gesture: gestureID, capture: captureID, value: state.cancelReason == .tapTimeout ? 1 : 2)

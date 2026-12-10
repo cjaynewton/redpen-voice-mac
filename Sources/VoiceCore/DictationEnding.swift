@@ -113,7 +113,11 @@ public enum DictationEnding {
 
     /// The same web address, or with no address the same window title.
     public static func sameConversation(start: BoxPrint, now: BoxPrint) -> Bool {
-        start.url == now.url && (start.url != nil || start.title == now.title)
+        sameConversation(start: start, title: now.title, url: now.url)
+    }
+
+    public static func sameConversation(start: BoxPrint, title: String?, url: String?) -> Bool {
+        start.url == url && (start.url != nil || start.title == title)
     }
 
     /// A dictation whose start box couldn't be checked, with words typed early (D-1603, widening D-1565). It used to
@@ -153,10 +157,9 @@ public enum DictationEnding {
     /// Words waiting for a click wait this long. A new dictation ends the wait sooner; Paste last keeps them.
     public static let waitSeconds: TimeInterval = 600
 
-    /// The bar while words wait (D-987, Oct 31 2026). It stays up the whole wait and asks, with two buttons. Copy puts
-    /// the words on the clipboard; Throw away types them nowhere. Either way Paste last still has them. It was a
-    /// 3 second note, then nothing for 10 minutes.
-    public static let waitQuestion = "No box here. Click where your words go"
+    /// Show the prompt once. The words stay armed after the prompt goes away.
+    public static let waitPromptSeconds: TimeInterval = 8
+    public static let waitQuestion = "Click where your words go"
     public static let copyButton = "Copy"
     public static let throwAwayButton = "Throw away"
     public static let copiedNote = "Copied"
@@ -167,13 +170,25 @@ public enum DictationEnding {
 
     /// While words wait, a place that never takes them: Voice's own windows, a page or a control, and in a browser
     /// anything short of a real text box (a failed read on a page must never release the words).
-    /// `textBoxOnly`: a try in a place Accessibility can't name already left nothing there (D-1603, the 07:28:51
-    /// T3 page on Nov 12 2026), and you haven't clicked since. Only a real text box takes the words then.
-    public static func waitRefuses(kind: FocusKind, inBrowser: Bool, ownWindow: Bool, textBoxOnly: Bool = false) -> Bool {
-        ownWindow || kind == .notText || (kind == .unknown && (inBrowser || textBoxOnly))
+    public static func waitRefuses(kind: FocusKind, inBrowser: Bool, ownWindow: Bool) -> Bool {
+        ownWindow || kind == .notText || (kind == .unknown && inBrowser)
     }
 
-    /// A real text box takes waiting words at once. A box Accessibility can't name (Electron apps) must be seen in
-    /// the same app twice in a row, so the moment between two apps doesn't count.
-    public static func waitTakes(kind: FocusKind, seenInARow: Int) -> Bool { kind == .text || seenInARow >= 2 }
+    /// After a refusal or explicit Paste last, even a real text box needs a fresh click. A place AX cannot name
+    /// always needs that click and a stable focus read, and never qualifies in a browser.
+    public static func readyForWaitingWords(kind: FocusKind, inBrowser: Bool, ownWindow: Bool,
+                                            requireFreshClick: Bool, clickedSince: Bool, settled: Bool) -> Bool {
+        guard !requireFreshClick || clickedSince,
+              !waitRefuses(kind: kind, inBrowser: inBrowser, ownWindow: ownWindow) else { return false }
+        return kind == .text || (clickedSince && settled)
+    }
+
+    /// A click releases waiting words only while it is fresh: made after arming, still recent, no key pressed since.
+    public static let waitClickSeconds: TimeInterval = 3
+    public static func freshClick(_ clickAt: Double?, armedAt: Double, now: Double, keyDownAgo: Double) -> Double? {
+        guard let clickAt, clickAt > armedAt,
+              now - clickAt <= waitClickSeconds,
+              now - keyDownAgo <= clickAt else { return nil }
+        return clickAt
+    }
 }

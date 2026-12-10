@@ -7,10 +7,13 @@ import VoiceCore
 /// First through Accessibility (replace the selection, which is empty at a plain cursor), checked by reading the
 /// cursor back; when an app says yes and does nothing, the text is typed instead, as key events.
 enum Insert {
+    typealias ExpectedEdit = (element: AXUIElement, before: String, range: NSRange, inserted: String, expected: String)
+
     /// `joining`: the dictation this text belongs to, when it is typed in pieces, so Take back removes all of it.
-    @MainActor static func text(_ text: String, joining: Int? = nil, confirmed: Bool = false, while still: () async -> Bool = { true }) async -> Bool {
+    @MainActor static func text(_ text: String, joining: Int? = nil, confirmed: Bool = false,
+                                onExpectedEdit: ((ExpectedEdit) -> Void)? = nil, onAXAccepted: (() -> Void)? = nil,
+                                while still: () async -> Bool = { true }) async -> Bool {
         typedSome = false; typedCount = 0; typedPadding = 0; unconfirmed = false; lastEdit = nil; draftAttempt = nil; observedInsertion = false
-        pendingEdit = nil
         guard !text.isEmpty else { return true }  // nothing to type; replacing the selection with "" would delete it
         guard EditBoundary.shared.begin() else { return false }
         var posting = true
@@ -35,6 +38,7 @@ enum Insert {
         let padded = spaced(fitted, before: el)
         typedPadding = padded.utf16.count - fitted.utf16.count
         let oldValue = value(el), oldRange = selectedRange(el)
+        let context = pasteContext(el)
         let expected = oldValue.flatMap { value in oldRange.flatMap { range -> String? in
             guard range.location <= value.utf16.count, range.length <= value.utf16.count - range.location else { return nil }
             return (value as NSString).replacingCharacters(in: range, with: padded)
@@ -43,7 +47,7 @@ enum Insert {
         if confirmed, expected == nil { Log.note("insert: draft target unreadable, not typed"); return false }
         if confirmed, let oldValue, let oldRange {
             draftAttempt = (el, .init(before: oldValue, range: oldRange, text: padded))
-            if let expected { pendingEdit = (el, oldValue, oldRange, padded, expected) }
+            if let expected { onExpectedEdit?((el, oldValue, oldRange, padded, expected)) }
         }
         func recordEdit(_ inserted: String) {
             guard let oldValue, let oldRange, oldRange.location <= oldValue.utf16.count,
@@ -56,12 +60,13 @@ enum Insert {
         let app = focusedElement().map { axApp($0.1) }
         let typeDirectly = confirmed && app.map { axMemory.skips($0) } == true
         if !typeDirectly, let before = oldRange, AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, padded as CFString) == .success {
+            onAXAccepted?()
             if confirmed, let expected {
                 unconfirmed = true  // an accepted AX edit may already be in the box when Escape interrupts the read
                 endPosting()
                 if await confirm(expected, in: el, while: still, attempts: 2) {
                     if let app { axMemory.landed(app) }
-                    unconfirmed = false; recordEdit(padded); remember(padded); return true
+                    unconfirmed = false; recordEdit(padded); remember(padded, in: el, context: context, before: oldValue, range: oldRange); return true
                 }
                 // An accepted edit can arrive late. Only fall back when neither text nor cursor changed.
                 guard value(el) == oldValue, selectedRange(el) == oldRange else {
@@ -71,7 +76,7 @@ enum Insert {
             // Moved by the length of the text: it landed. Otherwise the app said yes and did nothing.
             if !confirmed, let after = selectedRange(el), after.location == before.location + (padded as NSString).length || after.location > before.location {
                 if let app { axMemory.landed(app) }
-                recordEdit(padded); remember(padded); return true
+                recordEdit(padded); remember(padded, in: el, context: context, before: oldValue, range: oldRange); return true
             }
             guard await still() else { return false }
             if !posting {
@@ -99,11 +104,11 @@ enum Insert {
         endPosting()
         if confirmed, let expected {
             let landed = ok ? await confirm(expected, in: el, while: still) : false
-            if landed { unconfirmed = false; recordEdit(padded); remember(padded) }
+            if landed { unconfirmed = false; recordEdit(padded); remember(padded, in: el, context: context, before: oldValue, range: oldRange) }
             else { unconfirmed = true; Log.note("insert: draft typing not confirmed") }
             return landed
         }
-        if ok { recordEdit(padded); remember(padded) }
+        if ok { recordEdit(padded); remember(padded, in: el, context: context, before: oldValue, range: oldRange) }
         else if typedSome { recordEdit(String(decoding: padded.utf16.prefix(typedCount), as: UTF16.self)) }
         // A whole dictation in a box that says what it holds, and the box hasn't changed a second later: it may not
         // have landed. Never pasted automatically (a busy app can still take the typing late, and then it would be
@@ -228,8 +233,13 @@ enum Insert {
     /// confirm counts when one read shows exactly the text it was making. An attempt that stopped before any word
     /// arrived (two reads show the box as it was) runs once more where the cursor now is. Selected words are never
     /// replaced: the cursor goes to the end of the selection first, and the words go in after it.
+    private(set) static var finishVerified = false
+    private(set) static var finishUncertain = false
+
     @MainActor static func finishingText(_ words: String, joining: Int? = nil,
                                          while still: @escaping () -> Bool, retried: Bool = false) async -> Bool {
+        finishVerified = false
+        finishUncertain = false
         finishLeftNothing = false
         guard still(), canTypeAtFocus, let (element, pid) = focusedElement() else {
             finishLeftNothing = true
@@ -274,35 +284,66 @@ enum Insert {
             let quiet = await quietAfterListener()
             return sameTarget() && quiet
         }
-        // The box won't say what it holds or where its cursor is (some Electron and terminal boxes). Nothing can be
-        // confirmed there, so the words are typed as keys, as a whole dictation always was before the confirmed ending.
-        guard let before, let found = range else {
-            Log.note("finish typing: the box can't be read, typing without a confirming read")
-            let ok = await text(words, joining: joining, while: guarded)
-            if !ok { finishLeftNothing = !typedSome }
-            return ok
-        }
-        if found.length > 0 {
+        if let found = range, found.length > 0 {
             // Words you selected are never replaced (D-1603). The cursor goes to the end of the selection, read back.
-            guard await positionAfter(found, expected: before, in: element, while: { still() }) else {
+            guard let before, await positionAfter(found, expected: before, in: element, while: { still() }) else {
                 finishLeftNothing = true
                 Log.note("finish typing: text is selected and the cursor couldn't be moved past it, not typed"); return false
             }
             range = FinishInBox.caretPastSelection(found)
             Log.note("finish typing: text was selected, the words go in after the selection")
         }
-        let ok = await text(words, joining: joining, confirmed: true, while: guarded)
-        if ok { return true }
+        func pasteEnding() async -> Bool {
+            let result = await paste(words, shape: joining == nil ? .whole : .append,
+                                     while: { sameTarget() && quiet() })
+            finishLeftNothing = !result.posted
+            finishVerified = result.landed
+            finishUncertain = result.posted && !result.landed
+            return result.landed
+        }
+        // Submit the entire multiline string in one paste. Some editors handle a newline
+        // in a Unicode key event as a send even though the event has no Return key code.
+        if words.contains(where: \.isNewline) { return await pasteEnding() }
+        // The box won't say what it holds or where its cursor is (some Electron and terminal boxes). Nothing can be
+        // confirmed there, so the words are typed as keys, as a whole dictation always was before the confirmed ending.
+        guard let before, range != nil else {
+            Log.note("finish typing: the box can't be read, typing without a confirming read")
+            var acceptedAX = false
+            let ok = await text(words, joining: joining, onAXAccepted: { acceptedAX = true }, while: guarded)
+            finishUncertain = unconfirmed || (!ok && (typedSome || acceptedAX))
+            if !ok { finishLeftNothing = !finishUncertain }
+            return ok
+        }
+        var sentEdit: ExpectedEdit?
+        let ok = await text(words, joining: joining, confirmed: true, onExpectedEdit: { sentEdit = $0 }, while: guarded)
+        if ok { finishVerified = true; return true }
+        finishUncertain = observedInsertion || typedSome || unconfirmed
         let first = value(element)
         // Your key or click stops the confirming wait, not the typing already sent. One read of the same box
         // showing exactly the text being made counts as landed.
-        if let edit = pendingEdit, CFEqual(edit.element, element),
-           FinishInBox.landedOnRead(expected: edit.expected, actual: first) {
+        func confirmRead(_ actual: String?) -> Bool {
+            guard let edit = sentEdit, CFEqual(edit.element, element),
+                  FinishInBox.landedOnRead(expected: edit.expected, actual: actual) else { return false }
             unconfirmed = false
-            lastEdit = (edit.element, edit.before, edit.range, edit.inserted)
-            dictation = joining; remember(edit.inserted); dictation = nil
-            Log.note("finish typing: exact box read after the wait stopped")
+            finishUncertain = false
+            finishVerified = true
+            // A later press owns its own undo record. Its predecessor can still confirm its History result.
+            if still() {
+                lastEdit = (edit.element, edit.before, edit.range, edit.inserted)
+                dictation = joining
+                remember(edit.inserted, in: element, context: context, before: edit.before, range: edit.range)
+                dictation = nil
+            }
+            Log.note("finish typing: confirmed on a later read")
             return true
+        }
+        if confirmRead(first) { return true }
+        if finishUncertain, sentEdit != nil {
+            // Some editors apply the posted keys in batches. Read once more before classifying or retrying.
+            try? await Task.sleep(for: .milliseconds(150))
+            let later = value(element)
+            if confirmRead(later) { return true }
+            if let later, !FinishInBox.exact(before, later) { observedInsertion = true }
         }
         let pasteable = !observedInsertion && sameTarget() && quiet()
             && FinishInBox.mayPaste(before: before, first: first, settled: first, range: range,
@@ -315,17 +356,15 @@ enum Insert {
         // Nothing has arrived so far. A second read after the box settles decides.
         try? await Task.sleep(for: .milliseconds(Int(FinishInBox.mouseSettle * 1000)))
         let settled = value(element)
+        if confirmRead(settled) { return true }
         guard !Task.isCancelled, !observedInsertion, settled.map({ FinishInBox.exact(before, $0) }) == true else { return false }
         finishLeftNothing = true
+        finishUncertain = false
         if pasteable, sameTarget(), quiet(),
            FinishInBox.mayPaste(before: before, first: first, settled: settled, range: range,
                                 currentRange: selectedRange(element), sameTarget: true) {
             Log.note("insert: finishing box unchanged, trying one paste")
-            let result = await paste(words, shape: joining == nil ? .whole : .append,
-                                     while: { sameTarget() && quiet() })
-            // A paste that went out and wasn't confirmed may still arrive: the box has to be checked.
-            finishLeftNothing = !result.posted
-            return result.landed
+            return await pasteEnding()
         }
         // Your click or key stopped it, or the cursor moved, before any word arrived: once more where the cursor is.
         guard still(), FinishInBox.mayRetryAfterStop(before: before, first: first, settled: settled,
@@ -343,8 +382,6 @@ enum Insert {
     private static var observedInsertion = false
     /// The exact edit just sent by Voice, for the starting box's expected text. Not arbitrary text read afterward.
     private(set) static var lastEdit: (element: AXUIElement, before: String, range: NSRange, replacement: String)?
-    /// The confirmed insertion in flight: where it goes and the text the box should then read.
-    private static var pendingEdit: (element: AXUIElement, before: String, range: NSRange, inserted: String, expected: String)?
     /// Attempted AX draft or exact posted-key prefix. Never a confirmed edit record.
     private(set) static var draftAttempt: (element: AXUIElement, draft: DictationEnding.LateDraft)?
 
@@ -430,7 +467,7 @@ enum Insert {
             case .confirmed:
                 if clipboard.finish(confirmed: true) == .restored { Log.note("clipboard: put back after confirmed paste") }
                 else { Log.note("clipboard: something new was copied meanwhile, left as it is") }
-                remember(text)
+                remember(text, in: element, context: context, before: evidence.before, range: evidence.range)
                 return PasteResult(landed: true, copied: false, posted: true)
             case .failed(let reason): return failed(reason)
             case .wait: break
@@ -439,6 +476,29 @@ enum Insert {
             catch { return failed("cancelled") }
         }
         return failed("cancelled")
+    }
+
+    /// A delayed Return belongs to the field and document in which it was pressed.
+    static func returnField() -> () -> Bool {
+        guard let (element, pid) = focusedElement() else { return { false } }
+        let context = pasteContext(element)
+        return {
+            focusedElement().map { $0.1 == pid && CFEqual($0.0, element) } == true &&
+                pasteContext(element) == context
+        }
+    }
+
+    /// A held Return is posted after the editor settles. Bind it to the actual complete
+    /// words, field, document and caret at the ending, then recheck at the posting boundary.
+    static func verifiedReturnTarget(_ checked: String) -> (() -> Bool)? {
+        guard let (element, pid) = focusedElement(), let text = value(element), let caret = selectedRange(element),
+              EnterSend.wordsAtCaret(checked, text: text, caret: caret) else { return nil }
+        let context = pasteContext(element)
+        return {
+            focusedElement().map { $0.1 == pid && CFEqual($0.0, element) } == true &&
+                pasteContext(element) == context && selectedRange(element) == caret &&
+                value(element).map { FinishInBox.exact(text, $0) } == true
+        }
     }
 
     /// A web app can reuse the focused element when switching conversations.
@@ -503,14 +563,17 @@ enum Insert {
         var f: CFTypeRef?
         guard AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &f) == .success, let f,
               CFGetTypeID(f) == AXUIElementGetTypeID() else { return (.unknown, "none") }
-        let el = f as! AXUIElement
+        let browser = FocusGate.browsers.contains(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "")
+        return focus(of: f as! AXUIElement, inBrowser: browser)
+    }
+
+    static func focus(of el: AXUIElement, inBrowser: Bool) -> (kind: FocusKind, role: String) {
         var v: CFTypeRef?
         let role = AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &v) == .success ? (v as? String) : nil
         let editable = AXUIElementCopyAttributeValue(el, "AXEditableAncestor" as CFString, &v) == .success && v != nil
         var settable = DarwinBoolean(false)
         AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable)
-        let browser = FocusGate.browsers.contains(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "")
-        let kind = FocusGate.kind(role: role, editableAncestor: editable, valueSettable: settable.boolValue, inBrowser: browser)
+        let kind = FocusGate.kind(role: role, editableAncestor: editable, valueSettable: settable.boolValue, inBrowser: inBrowser)
         return (kind, role ?? "?")
     }
 
@@ -533,11 +596,10 @@ enum Insert {
     static func textInto(_ el: AXUIElement, _ text: String) -> Bool {
         guard !text.isEmpty, let before = value(el) else { return false }
         let padded = spaced(text, before: el)
+        let range = selectedRange(el), context = pasteContext(el)
         guard AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, padded as CFString) == .success,
               let after = value(el), after.utf16.count == before.utf16.count + padded.utf16.count, after.contains(padded) else { return false }
-        var pid: pid_t = 0
-        AXUIElementGetPid(el, &pid)
-        last = (padded, pid, Date()); lastDictation = nil; typedSince = false
+        remember(padded, in: el, context: context, before: before, range: range)
         return true
     }
 
@@ -580,7 +642,8 @@ enum Insert {
     // MARK: Taking back the last dictation
 
     /// What the last dictation put in, where, and when. Cleared once you type anything yourself.
-    private(set) static var last: (text: String, pid: pid_t, at: Date)?
+    private(set) static var last: (text: String, element: AXUIElement, context: [String],
+                                   expected: String, range: NSRange, at: Date)?
     static var typedSince = false
 
     /// The dictation being typed now, when it goes in pieces; pieces of the same one join up for Take back.
@@ -593,54 +656,40 @@ enum Insert {
     /// The space put in front of the text (0 or 1 unit), so typedCount can be matched back to the text itself.
     private(set) static var typedPadding = 0
 
-    private static func remember(_ text: String) {
-        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
-        if let d = dictation, d == lastDictation, let l = last, l.pid == pid, !typedSince { last = (l.text + text, pid, Date()) }
-        else { last = (text, pid, Date()) }
+    private static func remember(_ text: String, in element: AXUIElement, context: [String],
+                                 before: String?, range: NSRange?) {
+        guard let before, let range, Range(range, in: before) != nil else { last = nil; return }
+        let expected = (before as NSString).replacingCharacters(in: range, with: text)
+        var span = NSRange(location: range.location, length: text.utf16.count)
+        var words = text
+        if let d = dictation, d == lastDictation, let prior = last, !typedSince,
+           CFEqual(prior.element, element), prior.context == context, range.length == 0,
+           NSMaxRange(prior.range) == range.location, FinishInBox.exact(prior.expected, before) {
+            span = NSUnionRange(prior.range, span)
+            words = prior.text + text
+        }
+        last = (words, element, context, expected, span, Date())
         lastDictation = dictation
         typedSince = false
     }
 
-    /// Removes the last dictation if it is provably the last thing before the cursor. Returns nil when done, or the
-    /// reason it would not, so it never deletes words you typed yourself.
     @MainActor static func undoLast() async -> String? {
         guard let l = last else { return "Nothing to take back" }
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == l.pid else { return "Go back to the app it went into" }
         guard Date().timeIntervalSince(l.at) < 600 else { return "Too long ago, use Command-Z" }
-        let n = (l.text as NSString).length
-        let origin = focusedElement()?.0
         let events: [CGEventType] = [.keyDown, .leftMouseDown, .rightMouseDown]
         let counters = events.map { CGEventSource.counterForEventType(.hidSystemState, eventType: $0) }
-        let safe: () -> Bool = {
-            NSWorkspace.shared.frontmostApplication?.processIdentifier == l.pid
+        let safe = {
+            focusedElement().map { CFEqual($0.0, l.element) } == true && pasteContext(l.element) == l.context
                 && counters == events.map { CGEventSource.counterForEventType(.hidSystemState, eventType: $0) }
-                && origin.map { old in focusedElement().map { CFEqual(old, $0.0) } == true } == true
         }
-        func erase() async -> String? {
-            let deleted = await backspace(l.text.count, while: safe)
-            last = nil
-            return deleted == l.text.count ? nil : "Stopped because the box or input changed"
+        guard safe(), selectedRange(l.element) == NSRange(location: NSMaxRange(l.range), length: 0),
+              value(l.element).map({ FinishInBox.exact($0, l.expected) }) == true else {
+            return "The box or cursor changed, use Command-Z"
         }
-        // Best: the app tells us what sits before the cursor, and it matches exactly.
-        let sys = AXUIElementCreateSystemWide()
-        var f: CFTypeRef?
-        if AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &f) == .success, let f,
-           CFGetTypeID(f) == AXUIElementGetTypeID() {
-            let el = f as! AXUIElement
-            if let r = selectedRange(el), r.length == 0, r.location >= n {
-                var cf = CFRange(location: r.location - n, length: n)
-                var v: CFTypeRef?
-                if let param = AXValueCreate(.cfRange, &cf),
-                   AXUIElementCopyParameterizedAttributeValue(el, kAXStringForRangeParameterizedAttribute as CFString, param, &v) == .success,
-                   let before = v as? String {
-                    guard before == l.text else { return "The text has changed, use Command-Z" }
-                    return await erase()
-                }
-            }
-        }
-        // The app will not say (Electron apps often will not): only if you have typed nothing since.
-        guard !typedSince else { return "You typed since, use Command-Z" }
-        return await erase()
+        let removed = await replaceDraft(l.text, with: "", expectedBox: l.expected, in: l.element,
+                                         exactRange: l.range, proven: true, while: safe)
+        last = nil
+        return removed ? nil : "Could not verify the edit, check the box"
     }
 
     /// Deletes `count` characters before the cursor. No modifiers: with Fn held, Delete is forward delete, and with
@@ -737,7 +786,7 @@ enum Insert {
         wakeElectron(pid: pid)
     }
 
-    private static func wakeElectron(pid: pid_t) {
+    static func wakeElectron(pid: pid_t) {
         guard pid > 0 else { return }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
@@ -757,7 +806,7 @@ enum Insert {
     @MainActor static func type(_ text: String, while still: () async -> Bool = { true }) async -> Bool {
         let app = NSWorkspace.shared.frontmostApplication?.processIdentifier
         var ok = false
-        for chunk in Array(text.utf16).chunks(of: 20) {
+        for chunk in typingChunks(text) {
             if NSWorkspace.shared.frontmostApplication?.processIdentifier != app { Log.note("insert: app changed while typing, stopped"); return false }
             guard await still() else { Log.note("insert: you typed or clicked, stopped"); return false }
             // A tab change keeps the same app: check the place itself too, so the rest never become page shortcuts.
@@ -776,8 +825,23 @@ enum Insert {
         guard ok else { return false }
         return await still()
     }
-}
-
-private extension Array {
-    func chunks(of n: Int) -> [[Element]] { stride(from: 0, to: count, by: n).map { Array(self[$0..<Swift.min($0 + n, count)]) } }
+    /// One event holds at most 20 UTF-16 units. Keep an emoji together where it fits.
+    /// Unusually long graphemes may span events, always at a Unicode scalar boundary.
+    static func typingChunks(_ text: String) -> [[UInt16]] {
+        var chunks: [[UInt16]] = [], chunk: [UInt16] = []
+        func append(_ units: String.UTF16View) {
+            if chunk.count + units.count > 20, !chunk.isEmpty {
+                chunks.append(chunk)
+                chunk.removeAll(keepingCapacity: true)
+            }
+            chunk.append(contentsOf: units)
+        }
+        for character in text {
+            let value = String(character)
+            if value.utf16.count <= 20 { append(value.utf16) }
+            else { for scalar in value.unicodeScalars { append(String(scalar).utf16) } }
+        }
+        if !chunk.isEmpty { chunks.append(chunk) }
+        return chunks
+    }
 }

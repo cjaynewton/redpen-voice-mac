@@ -30,6 +30,6 @@ let package = Package(
                                                             .product(name: "Tokenizers", package: "swift-transformers")],
                           linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])]),
         .executableTarget(name: "redpen-voice-test", dependencies: ["VoiceCore"]),
-        .testTarget(name: "VoiceCoreTests", dependencies: ["VoiceCore"], path: "Tests", exclude: ["private"]),
+        .testTarget(name: "VoiceCoreTests", dependencies: ["VoiceCore", "RedpenVoice"], path: "Tests", exclude: ["private"]),
     ]
 )

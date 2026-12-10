@@ -10,6 +10,7 @@ func check(_ name: String, _ ok: Bool, _ detail: String = "") {
 }
 
 // Focused inert checks. Exits before the wider suite, with no microphone, input events or live Chrome calls.
+chromeRunnerChecks(check)
 if CommandLine.arguments.contains("--media-delivery") {
     browserPauseChecks(check)
     deliveryDiagnosticsChecks(check)
@@ -906,6 +907,8 @@ if let c = ch.cut(longTalk, from: 0) { check("chunk.forced", c >= 4 * 16000 && c
 check("chunk.fromLastCut", ch.cut(talk + tone(1), from: 6 * 16000) == nil)
 check("quiet.end", Chunker.endsQuiet(tone(2) + hush(0.5), from: 0) && !Chunker.endsQuiet(tone(2), from: 0) && !Chunker.endsQuiet(hush(2), from: 0))
 check("quiet.after", !Chunker.hasSpeech(tone(2) + hush(1), from: 2 * 16000 + 800, reference: 0) && Chunker.hasSpeech(tone(2) + hush(0.5) + tone(1), from: 2 * 16000 + 800, reference: 0))
+
+endingTailChecks(check)
 // How you talk: speech time and the pauses between stretches of speech.
 var tp = TalkProfile()
 tp.add(tone(2) + hush(0.3) + tone(2) + hush(1.0) + tone(1), words: 12)
@@ -1152,7 +1155,7 @@ do {
     var enter = EnterSend()
     enter.arm(now: 10)
     check("endingPrefix.EnterHeldForCheckedWords", enter.keyDown(code: 36, flags: 0, own: false, repeated: false, now: 10) == .hold(id: 1))
-    check("endingPrefix.readyCacheDoesNotReleaseEnter", enter.isWaiting && enter.capReached(id: 1, now: 10.1) == nil)
+    check("endingPrefix.readyCacheDoesNotReleaseEnter", enter.isWaiting && !enter.dropAtDeadline(id: 1, now: 10.1))
     check("endingPrefix.confirmedDeliveryReleasesEnterOnce", enter.release(id: 1) == 36 && enter.release(id: 1) == nil)
 }
 
@@ -1429,12 +1432,12 @@ do {
         check("enter.secondEnterSendsNow", r.keyDown(code: 36, flags: 0, own: false, repeated: false, now: 11) == .sendNow(id: 1))
         check("enter.secondEnterUpSwallowed", r.keyUp(code: 36, own: false) == .swallow)
         check("enter.releaseOnce", r.release(id: 1) == 36 && r.release(id: 1) == nil)
-        check("enter.capAfterReleaseNothing", r.capReached(id: 1, now: 20) == nil)
-        // A fresh press waits for its words, then the 5 s cap sends it if they never come.
+        check("enter.capAfterReleaseNothing", !r.dropAtDeadline(id: 1, now: 20))
+        // A fresh press waits for its words, then the 5 s cap drops it if they never come.
         r.arm(now: 30)
         check("enter.nextPressNewID", r.keyDown(code: 76, flags: 0, own: false, repeated: false, now: 30.1) == .hold(id: 2))
-        check("enter.capNotEarly", r.capReached(id: 2, now: 33) == nil)
-        check("enter.capAtFiveSendsSameKey", r.capReached(id: 2, now: 35.1) == 76)
+        check("enter.capNotEarly", !r.dropAtDeadline(id: 2, now: 33))
+        check("enter.shortDeadlineDrops", r.dropAtDeadline(id: 2, now: 35.1))
         check("enter.releaseAfterCapNothing", r.release(id: 2) == nil)
         // An ending arms for its whole length; a renewal never shortens it.
         r.arm(now: 60, for: E.endingArmLength); r.arm(now: 61)
@@ -1483,9 +1486,9 @@ do {
         r.arm(now: 100)
         check("long.enterHolds", r.keyDown(code: 36, flags: 0, own: false, repeated: false, now: 100.1) == .hold(id: 1))
         check("long.enterWaitLonger", r.waitLonger(id: 1, now: 100.2))
-        check("long.enterCapDoesNotSend", r.capReached(id: 1, now: 105.2) == nil && r.capReached(id: 1, now: 116) == nil)
+        check("long.enterCapDoesNotSend", !r.dropAtDeadline(id: 1, now: 105.2) && !r.dropAtDeadline(id: 1, now: 116))
         check("long.enterNotDroppedEarly", !r.dropAtDeadline(id: 1, now: 130))
-        check("long.enterCapNeverSendsLong", r.capReached(id: 1, now: 200) == nil)
+        check("long.enterStillWaiting", r.isWaiting)
         check("long.enterDroppedAtMinute", r.dropAtDeadline(id: 1, now: 160.3))
         check("long.enterDroppedOnce", !r.dropAtDeadline(id: 1, now: 170) && r.release(id: 1) == nil && !r.drop(id: 1))
         check("long.enterUpStillSwallowed", r.keyUp(code: 36, own: false) == .swallow)
@@ -1501,11 +1504,11 @@ do {
         check("long.enterYourSecondEnterSends", r.keyDown(code: 36, flags: 0, own: false, repeated: false, now: 401) == .sendNow(id: 3))
         check("long.enterReleaseSends", r.release(id: 3) == 36 && !r.dropAtDeadline(id: 3, now: 500))
         check("long.waitLongerOnlyWaiting", !r.waitLonger(id: 3, now: 402) && !r.waitLonger(id: 9, now: 402))
-        // A short dictation is untouched: the 5 s cap still sends.
+        // A short dictation expires at its own 5 s cap.
         _ = r.keyUp(code: 36, own: false); _ = r.keyUp(code: 36, own: false)
         r.arm(now: 600)
         check("long.shortStillCaps", r.keyDown(code: 36, flags: 0, own: false, repeated: false, now: 600.1) == .hold(id: 4)
-              && !r.dropAtDeadline(id: 4, now: 700) && r.capReached(id: 4, now: 605.2) == 36)
+              && r.dropAtDeadline(id: 4, now: 605.2) && r.release(id: 4) == nil)
 
         // The one paste confirms as typing does, allowing for the box's own spacing; Paste last stays exact.
         let loose = PasteEvidence(before: "Plan. Fix", range: NSRange(location: 9, length: 0), text: " the bar  now.", loose: true)
@@ -1529,13 +1532,10 @@ do {
     check("ending.waitRefusesUnknownInBrowser", DictationEnding.waitRefuses(kind: .unknown, inBrowser: true, ownWindow: false))
     check("ending.waitAllowsBrowserTextBox", !DictationEnding.waitRefuses(kind: .text, inBrowser: true, ownWindow: false))
     check("ending.waitAllowsElectronBox", !DictationEnding.waitRefuses(kind: .unknown, inBrowser: false, ownWindow: false))
-    check("ending.textBoxTakesAtOnce", DictationEnding.waitTakes(kind: .text, seenInARow: 1))
-    check("ending.unknownBoxSeenOnceWaits", !DictationEnding.waitTakes(kind: .unknown, seenInARow: 1))
-    check("ending.unknownBoxSeenTwiceTakes", DictationEnding.waitTakes(kind: .unknown, seenInARow: 2))
     // A video page in Chrome (the web area) never takes waiting words, so a click on the video does nothing.
     check("ending.videoPageNeverTakes", DictationEnding.waitRefuses(kind: fk("AXWebArea", web: true), inBrowser: true, ownWindow: false))
-    check("ending.browserTextFieldTakes", !DictationEnding.waitRefuses(kind: fk("AXTextField", web: true), inBrowser: true, ownWindow: false)
-          && DictationEnding.waitTakes(kind: fk("AXTextField", web: true), seenInARow: 1))
+    check("ending.browserTextFieldTakes", DictationEnding.readyForWaitingWords(kind: fk("AXTextField", web: true),
+          inBrowser: true, ownWindow: false, requireFreshClick: true, clickedSince: true, settled: false))
 }
 
 // While you talk (D-972): typed into the box, or on the bar and in once at the end. No windows, keys or AX edits:
@@ -1651,7 +1651,7 @@ do {
     // No box: the bar asks while the words wait, plain and short, with no colon or em dash.
     let lines = [DictationEnding.waitQuestion, DictationEnding.copyButton, DictationEnding.throwAwayButton,
                  DictationEnding.copiedNote, DictationEnding.thrownAwayNote]
-    check("wait.question", DictationEnding.waitQuestion == "No box here. Click where your words go")
+    check("wait.question", DictationEnding.waitQuestion == "Click where your words go")
     check("wait.buttons", DictationEnding.copyButton == "Copy" && DictationEnding.throwAwayButton == "Throw away")
     check("wait.plain", lines.allSatisfy { !$0.contains("\u{2014}") && !$0.contains("\u{2013}") && !$0.contains(":") })
     check("wait.short", DictationEnding.waitQuestion.count <= 40 && DictationEnding.thrownAwayNote.count <= 40)
@@ -1871,7 +1871,9 @@ do {
 
 // History window (D-825): keep a week, keep nothing, delete one, and the file stays readable only by you.
 do {
-    let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("rv-history-test-\(UUID().uuidString).jsonl")
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rv-history-test-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("history.jsonl")
     let h = History(url: url)
     let now = Date()
     let old = Entry(date: now.addingTimeInterval(-9 * 24 * 3600), raw: "old one", seconds: 2, app: "Notes", inserted: true)
@@ -1889,8 +1891,9 @@ do {
     check("history.private", perms == 0o600, String(perms, radix: 8))
     h.apply(keep: "none", now: now)
     check("history.applyNone", h.all().isEmpty)
-    try? FileManager.default.removeItem(at: url)
 }
+
+try historyArchiveChecks(check)
 
 // Stats (D-837): daily counts in their own file, numbers only; the history's keep choice and deletes never touch them.
 do {
@@ -3404,6 +3407,7 @@ do {
 
 finishInBoxChecks { name, ok in check(name, ok) }
 landingReplayChecks { name, ok in check(name, ok) }
+clickPasteFocusLockChecks { name, ok in check(name, ok) }
 // R3 talking bar: detached/stacked displays, shape changes, and the mouse entry to the existing talk gesture.
 do {
     let main = CGRect(x: 0, y: 0, width: 1440, height: 900)
@@ -3454,6 +3458,7 @@ do {
 }
 
 barClickChecks { name, ok in check(name, ok) }
+quietInkChecks { name, ok in check(name, ok) }
 
 print("\(pass) passed, \(fail) failed")
 exit(fail == 0 ? 0 : 1)

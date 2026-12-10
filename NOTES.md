@@ -465,3 +465,72 @@
 
 - Added the exact 14.5 offscreen Talking and Names & words captures in dark and light, with provenance hashes, for the authorized D-1832 website refresh. These four images were already rendered by the signed executable before its normal AppDelegate was created. No rebuild or install.
 - The older meeting-bar screenshot path creates AppDelegate and HUD event monitors before returning to its fixture. It was inspected but not run under the no-new-live-input-test boundary. The website owner is asked to omit the stale meeting-bar picture and retain the current native Meetings menu/settings images until a safe current capture is available. The proposed Meetings redesign remains local-only.
+
+## 2026-11-20 [codex] Voice bug-fix base and regression fixtures
+
+- The installed 0.12.2 build 14.5 names 8777647 in RedpenSourceCommit. bb20ac8 also changes the floating bar and media handling. The bug-fix branch starts at 8777647.
+- The installed History reader requires a Boolean inserted field in every row. An uncertain result keeps that field for rollback and records uncertainty separately.
+- A removable volume can reject exclusive rename. The synthetic fallback fixture runs competing imports against an existing edited transcript. Meeting recovery also distinguishes an unreadable track from an empty track and salvages complete samples before a trailing byte.
+- The closed Writing bar hides routine detail. Its native offscreen checks now exercise the visible blocked-hold warning, its restoration, and the quit-timeout notice. Hardware reconnect during a meeting and a permanent Whisper or Tidy hang remain unverified.
+
+## 2026-11-20 [codex] D-1962 rewrite fallbacks and safe line breaks
+
+- Rewrite tries the guarded Apple tidy and shaping rules first. If the response is rejected, start over from the original dictation, apply Fillers.strip and TextShape, and check against the original again. If that fails, the caller keeps the exact raw text. Either accepted prose path may ask the on-device model once for sentence indices. Only verified whitespace changes are used.
+- Short multiline endings take the same single-paste route as longer ones. The synthetic editor checks that no typed key or Accessibility insert is attempted for the line breaks. A separate test pastes literal paragraphs into an offscreen native text view using a private pasteboard.
+- The private acceptance text stays outside Git. The runner prints sample IDs, the path taken and check results. Its optional local report is the place to see the actual text produced by the rules fallback.
+
+## 2026-11-20 [codex] Chrome pause by process ID
+
+- Chrome accepted both window and tab IDs as text in raw Apple event object specifiers. With two hidden copies of Chrome for Testing, CoreAudio's sounding PID mapped to the older main process. The pause and resume workers both reached its looping audio. The newer process returned code 12.
+- The discovery journal stops accepting answers at the monotonic deadline, including the interval before the waiting thread wakes. A late answer leaves the original tab ID available for reconciliation.
+
+## 2026-11-20 [claude] Chrome guard review fixes
+
+- An Apple event needs one whole tick (1/60 s) of time. With less than that left the ask cannot send, so discovery now stops as a timed-out run. It checks before writing a tab to the journal, and a send that could not leave ends the run instead of marking the remaining tabs slow.
+- A failed read of a window's front tab counts as 0, as the AppleScript did. The window's tabs are still asked.
+- Process arguments are parsed from the bytes the second sysctl call reports, in VoiceCore, and a short buffer gives nil. Arguments that cannot be read count as automated, so a Chrome that can be read ranks ahead.
+- Left as built: a known-tab answer that is not a number stays an error (the old runner read it as "clear", which lets go of a tab that confirmed nothing). The last Chrome is remembered only after a confirmed pause, because a hold exists only after one.
+
+## 2026-11-20 [claude] A release goes back to the Chrome its pause was sent to
+
+- The line above was wrong about holds. A tab that was sent a pause and never answered is still released once, when the talking ends, on quit, or when someone else presses play. No Chrome had been remembered for it, so with two copies running that release could go to the other one and leave the video paused.
+- Each pause ask now writes down the process it is sent to (process id and start time) before sending. A release looks up its own ask first, then the asks it inherited, and goes to that Chrome if it is still running. A process id that was reused has a different start time and does not match. With none of them running, the old order decides.
+- The last confirmed Chrome is still set only by a confirmed pause, so a test copy that timed out never outranks the real one on the next pause.
+- Not changed: a known-tab call still stops at the first window it cannot read, as the old runner did. A second press while one Chrome holds a pause and another makes sound still asks the one making sound.
+
+## 2026-11-26 [codex] Whisper drops tails of one second or less
+
+- WhisperKit 1.1.1 skips the decode loop at 16,000 samples or fewer. A dictation over 20 seconds can reach that cutoff after earlier pieces have been checked.
+- The shared Whisper call sends 20,000 samples for those clips, adding zeros after the original audio. Both retries use the same padded input. Silence cleanup still measures the original clip. The job log records the original and padded sample counts.
+- Keep padding in the shared call when combining this branch with the fake-Yeah recheck. The final recheck should use the same padding as every other Whisper call.
+
+## 2026-11-26 [codex] D-2285 Whisper ending tails
+
+- After a checked cut, the release tail uses Chunker's speech threshold relative to the preceding talk. A quiet tail calls neither engine. The final partial frame is included so release does not hide its sound.
+- A lone filler from Parakeet on up to 1.5 seconds of ending audio uses the ordinary Whisper ending with the same audio and prompt. The decision log records the route, duration and counts. The saved history has text only, so live speech accuracy remains unverified.
+- An isolated CPU run of Parakeet v2 on 8,000 zero samples returned raw "Okay." The existing silence cleaner removes that result at a zero peak. The probe shows the model can generate a filler from silence.
+
+## 2026-11-26 [codex] D-2285 review corrections
+
+- Measuring a tail against loud earlier speech skipped the reviewer's soft 0.632 s word after 5 s and 30 s of louder audio. The check now measures the tail alone and skips only below both 0.003 peak and 0.0015 maximum frame RMS. It includes the partial final frame and logs both levels.
+- The filler recheck applies only after a checked cut. A successful empty Whisper result stands. A verifier error keeps Parakeet's candidate unless cancelled. The Session checks use the reviewer's synthesized word and stub engines.
+
+## 2026-11-26 [codex] D-2285 digital silence only
+
+- CPU Parakeet decoded the reviewer's padded "Yeah" and "Tuesday" at peak 0.0029, below the previous skip rule. A checked tail now skips only below peak 0.0001. Frame RMS stays in the decision log. The regressions use the same PCM, including the 0.780 s pad, through the Session with stub engines.
+
+## 2026-11-26 [codex] D-2285 short filler verification
+
+- WhisperKit defaults to a one-second end clip. Filler verification alone sets that clip to zero and sends the original PCM. A non-empty cleaned hearing confirms Parakeet's exact word. The log records the outcome, input duration, and zero padding.
+- Gain to peak 0.3 with a 1,500x cap rescued the 0.0002 spoken fixtures but turned speech-free noise into a non-empty cleaned hearing. The release path keeps the original levels, so exceptionally quiet real fillers can still be dropped by an empty verification.
+
+## 2026-11-26 [codex] Combined Whisper endings
+
+- Ordinary Whisper clips up to one second get trailing zeros to reach 20,000 samples. The filler recheck keeps the original PCM and uses a zero end clip. The ending log reports the actual padding.
+- An ordinary short clip is skipped only when all but at most one sample are below 0.0001. More than one above-floor sample or a nonfinite sample still reaches Whisper. Quiet bare “Thank” is handled by the existing silence cleaner.
+- The recheck uses the original gain. The quiet-word retries remain an option for the owner to evaluate separately.
+
+## 2026-12-10 [codex] D-2754 click-to-paste and live focus lock
+
+- A proven finishing refusal waits for a new click, including when a text box is still focused. An accepted but unreadable Accessibility edit is uncertain. The waiting prompt expires after eight seconds, and the words can remain armed for ten minutes.
+- Live edits require the original app, window, element and conversation. Once a mismatch is observed, the dictation's live edits stay stopped. The ending still uses the existing exact recovery rules and observed-send checks.

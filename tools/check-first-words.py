@@ -10,6 +10,7 @@ import os
 import re
 import json
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,10 +31,12 @@ transcriber_source = (ROOT / "Sources/RedpenVoice/Transcriber.swift").read_text(
 insert_source_early = (ROOT / "Sources/RedpenVoice/Insert.swift").read_text()
 session = block(transcriber_source, "final class Session:")
 gate = block(transcriber_source, "actor Gate {")
+whisper_input = block(transcriber_source, "private static func whisperInput(")
 recording = block((ROOT / "Sources/RedpenVoice/SoundTap.swift").read_text(), "final class Recording:")
 # Passive source contracts for the real AppDelegate/adapter path, alongside runtime audio/state checks below.
 app_source = (ROOT / "Sources/RedpenVoice/main.swift").read_text()
-begin = block(app_source, "private func begin()")
+begin = block(app_source, "private func begin(at")
+attach_mic = block(app_source, "private func attachPressMic(")
 activate = block(app_source, "private func activateStart(")
 media = block(app_source, "private func startMedia(")
 confirmed = block(app_source, "private func whenMediaConfirmed(")
@@ -45,9 +48,11 @@ resolve_target = block(app_source, "private func resolveStartTarget(")
 fallback_target = block(app_source, "private func fallbackStartTarget(")
 prepare = block(app_source, "private func prepareStart(")
 cancel = block(app_source, "private func cancel(")
+mic_tail = block(app_source, "private func finishMicTail(")
+ending = block(app_source, "private func end(at")
 wiring_checks = [
-    ("bar on first accepted down before recorder attach", begin.index('hud.show("", level: true)') < begin.index("recorder.begin(")),
-    ("capture attaches before yielding setup", begin.index("recorder.begin(") < begin.index("DispatchQueue.main.async { [weak self] in self?.prepareStart")),
+    ("bar on first accepted down before recorder attach", begin.index('hud.show("", level: true)') < begin.index("attachPressMic(capture)")),
+    ("capture attaches before yielding setup", begin.index("attachPressMic(capture)") < begin.index("DispatchQueue.main.async { [weak self] in self?.prepareStart")),
     ("no target/media discovery or delayed HUD on start path", all(term not in begin for term in ["Insert.focus", "boxPrint", "playingApps()", "SoundTap.loudness", "asyncAfter", "loadNames", "engine.session("])),
     ("HUD orders on initial show", "panel.orderFrontRegardless()" in block(hud_source, "func show(") or ("transition(" in block(hud_source, "func show(") and "panel.orderFrontRegardless()" in block(hud_source, "private func transition("))),
     ("capture promotion needs confirmation and bounded target result", "capture.confirmed, capture.targetDone" in block(app_source, "private func activateIfReady(")),
@@ -58,14 +63,21 @@ wiring_checks = [
     ("pending tap disposable on every cancel reason", "onCancel(state.cancelReason)" in hold_source and "cancel(disposableTap: pending?.confirmed == false || reason != .otherKey)" in cancel),
     ("old ending waits for entire pending tap window", "onPendingTap(until)" in hold_source and "keys.onPendingTap =" in app_source and "deliveries.deferTap(until:" in app_source and "deliveries.confirm()" in block(app_source, "private func confirmStart()")),
     ("recorder serializes pre-roll before live buffer", block(recorder_source, "func begin(").index("for b in pre { onBuffer(b) }") < block(recorder_source, "func begin(").index("lock.unlock()")),
-    ("default mic moves after the release tail, never during pending capture", "pendingStart == nil" in block(app_source, "private func remicIfDefaultMoved(") and 'remicIfDefaultMoved(reason: "input moved while talking")' in block(app_source, "private func end()")),
+    ("default mic moves after the release tail, never during pending capture", "pendingStart == nil" in block(app_source, "private func remicIfDefaultMoved(") and 'remicIfDefaultMoved(reason: "input moved while talking")' in mic_tail and "self.finishMicTail(" in ending),
     ("input tracking starts on first down and is carried into drafts", "keys.trackDraft(since: capture.beganUptime)" in begin and "input: capture.input" in activate),
     ("late target cannot ignore real typing", "capture.input?.snapshot().typingAt == nil" in block(app_source, "private func startTargetUnchanged(")),
     ("missing start target cannot claim later box for drafts", "if startBox == nil { drafting?.draftsStopped = true; drafting?.checksStopped = true" in activate),
-    ("cold recorder starts on accepted down before attaching capture", begin.index("if !recorder.isRunning") < begin.index("recorder.start(format: format)") < begin.index("recorder.begin(")),
-    ("cold bar flushed before starting hardware", begin.index("hud.flushInitialDisplay()") < begin.index("recorder.start(format: format)")),
+    ("cold recorder attaches capture before starting hardware", attach_mic.index("recorder.begin(") < attach_mic.index("recorder.startForPress(")),
+    ("cold bar flushed before starting hardware", attach_mic.index("hud.flushInitialDisplay()") < attach_mic.index("recorder.startForPress(")),
+    ("physical stop timestamp survives target discovery", all((
+        "apply(action, at: e.timestamp)" in hold_source,
+        "case .end: onUp(timestamp)" in hold_source,
+        "self?.end(at: at)" in app_source,
+        "capture.releasedUptime = capture.releasedUptime ?? releasedUptime" in ending,
+        "end(at: released)" in activate,
+    ))),
     ("activation never starts cold mic late", "recorder.start(" not in activate and "recorder.begin(" not in activate),
-    ("accepted down cancels resume before deferred setup", begin.index("resumeWork?.cancel(); resumeWork = nil") < begin.index("recorder.begin(") and "resumeWork" not in media),
+    ("accepted down cancels resume before deferred setup", begin.index("resumeWork?.cancel(); resumeWork = nil") < begin.index("attachPressMic(capture)") and "resumeWork" not in media),
     ("accepted down invalidates old resume callback", "if pausedMedia { pausedMedia = true }" in begin),
     ("tap cancel permits held media to resume", "resumeMedia()" in cancel and "pendingStart = nil" in cancel),
     ("pending Escape discard also releases media hold", "resumeMedia()" in block(block(app_source, "private func discard()"), "if let capture = pendingStart")),
@@ -74,7 +86,7 @@ wiring_checks = [
     ("slow AX calls get policy timeout", "min(StartTargetWait.callTimeout, left)" in target_source),
     ("target cap runs synchronous fallback only after policy decision", "case .fallback:" in resolve_target and "accepted = fallbackStartTarget(capture)" in resolve_target and "StartTargetWait.cap" in prepare),
     ("fallback retains old focus capture with identity rechecks", all(term in fallback_target for term in ["Insert.focus().kind == .text", "Insert.focusedElement()", "Self.boxPrint(element, withText: true)", "CFEqual(current, element)", "CFEqual(currentWindow, window)"]) and fallback_target.count("startTargetUnchanged(capture)") == 2),
-    ("unverified target keeps complete ending for explicit paste", "let targetUncertain = startTargetUncertain" in app_source and "var kept = targetUncertain" in app_source and "DictationEnding.holdsUncheckedStart(" in app_source and "unchecked start box and a send was seen, kept for Paste last" in app_source),
+    ("unverified target keeps complete ending for explicit paste", "let targetUncertain = startTargetUncertain" in app_source and "let heldAfterUncheckedSend = targetUncertain" in app_source and "var kept = holdFormattedEnding || heldAfterUncheckedSend" in app_source and "DictationEnding.holdsUncheckedStart(" in app_source and "unchecked start box and a send was seen, kept for Paste last" in app_source),
     ("unverified target blocks legacy live typing", "guard !startTargetUncertain else" in block(app_source, "private func piece(")),
     ("slow and capped counts and elapsed time logged", all(term in resolve_target for term in ["elapsed_ms=", "slow_count=", "capped_count=", "accepted="])),
     ("first draft trace carries no text length", "StartTrace.note(.firstDraftReady, gesture: traceID)" in session and "firstDraftReady, gesture: traceID, count:" not in session),
@@ -86,7 +98,7 @@ resume_adapter = media_adapter[media_adapter.index("static func resume("):media_
 wiring_checks += [
     ("browser pause has separate lifecycle and recording gate", "BrowserPauseOperation" in media_adapter and "needsPause:" in media and "self?.session === s" in media),
     ("old browser completion cannot mutate new hold", media.index("guard self.mediaPause.owns(pauseToken), self.session === s") < media.index("self.pausedHow = how", media.index("guard self.mediaPause.owns(pauseToken), self.session === s"))),
-    ("browser operation stops when recording ends", "browserPause?.stop()" in block(app_source, "private func end()")),
+    ("browser operation stops when recording ends", "browserPause?.stop()" in block(app_source, "private func end(at")),
     ("browser cancellation stops future pauses", "browserPause?.stop(cancelled: true)" in cancel),
     ("accepted down transfers browser marks", "browserPause?.transfer(to: mediaPause.generation)" in begin),
     ("resume waits for in-flight browser answer", "operation.onSettled" in resume_media and "!operation.finished" in resume_media),
@@ -102,7 +114,7 @@ wiring_checks += [
     ("release shrinks the hold to tabs not reached yet", "hold.remaining(after: result)" in block(app_source, "private func releaseBrowserPause(") and "progress:" in block(app_source, "private func releaseBrowserPause(")),
     ("a hold never outlives one release pass", "if result.unresolved.isEmpty" not in app_source and "self.pausedMedia = false; self.browserResume = nil" in block(app_source, "private func releaseBrowserPause(")),
     ("one log line per release and resumed only when played", block(app_source, "private func releaseBrowserPause(").count("Log.note(") == 2 and 'Log.note("media: resumed")' not in block(app_source, "private func resumeNow()") and "no answer timed_out" not in media_adapter),
-    ("one log line per pause ask with measured times", block(media_adapter, "static func pauseBrowser(").count("Log.note(") == 1 and "elapsed_ms=4000" not in media_adapter and "onProgress" not in block(media_adapter, "static func pauseBrowser(") and "Chrome pause, " not in app_source),
+    ("one log line per pause ask with measured times", block(media_adapter, "static func pauseBrowser(").count('Log.note("media browser: pause ') == 1 and "elapsed_ms=4000" not in media_adapter and "onProgress" not in block(media_adapter, "static func pauseBrowser(") and "Chrome pause, " not in app_source),
     ("zero confirmed pauses hand back no hold", "done(hold.holds ? .chrome(token: token, hold: hold) : nil, result)" in media_adapter),
     ("loose ends get one idle look", "mediaLooseEnds.take()" in block(app_source, "private func tidyMediaLooseEnds()") and "tidyMediaLooseEnds()" in block(app_source, "private func resumeMedia()")),
     ("completed resume clears its takeover reference", "self.browserResume = nil" in block(app_source, "private func releaseBrowserPause(")),
@@ -112,9 +124,11 @@ wiring_checks += [
 ]
 chrome_media = block(app_source, "private func startChromeMedia(")
 settings_source = (ROOT / "Sources/RedpenVoice/SettingsWindow.swift").read_text()
+indicator_preview = (ROOT / "Sources/RedpenVoice/IndicatorSettingsPreview.swift").read_text()
+indicator_source = (ROOT / "Sources/RedpenVoice/VoiceIndicator.swift").read_text()
 wiring_checks += [
-    ("level bar setting has no Off and no stale help line", 'Text("Classic bars").tag("classic")\n' in settings_source and settings_source.count('tag("off")') == 1 and "near the bottom of the screen" not in settings_source and 'row("Level bar") {' in settings_source),
-    ("a config saved with the level bar off still loads as the pen line", 'model.config.levelLook == "off" ? "pen" : model.config.levelLook' in settings_source and 'var levelLook: String { showLevel ? (levelStyle ?? "pen") : "off" }' in (ROOT / "Sources/RedpenVoice/Config.swift").read_text() and app_source.count('config.levelLook == "off"') == 3),
+    ("indicator choices have no Off and use the native waveform chooser", 'IndicatorShapeChoices(selection: $indicatorShape' in settings_source and 'VoiceIndicator.Shape.allCases' in indicator_preview and 'case ribbon, strokes, thread' in indicator_source and "near the bottom of the screen" not in settings_source),
+    ("a config saved with the level bar off still loads as the pen line", 'config.levelLook == "off" ? "pen" : config.levelLook' in app_source and 'var levelLook: String { showLevel ? (levelStyle ?? "pen") : "off" }' in (ROOT / "Sources/RedpenVoice/Config.swift").read_text() and app_source.count('config.levelLook == "off"') == 3),
     ("draft blocked line names the kind and never the key", all(term in block(app_source, "private func draftBlocked(") for term in ["category=click", "category=\\((input.kind ?? .otherKey).rawValue)"]) and all(term not in block(app_source, "private func draftBlocked(") for term in ["keyAt", "nearestTalkAt", "keyCode"])),
     ("accessibility skip is for live pieces only and logged once", "let typeDirectly = confirmed && app.map { axMemory.skips($0) } == true" in insert_source_early and "if let app, axMemory.missed(app) {" in insert_source_early),
     ("drafts cut from the first sound and wake every tenth of a second", "let chunker = DraftChunker()" in block(session, "func streamDrafts()") and "milliseconds(100)" in block(session, "func streamDrafts()") and "first: !wroteWords" in block(session, "func streamDrafts()")),
@@ -145,13 +159,14 @@ wiring_checks += [
     ("prefix adapter never retries uncertain edit", replace_source.count("backspace(") == 1 and replace_source.count("type(edit.replacement,") == 1),
     ("new press preserves finishing session tail", "invalidateTail" not in begin and "clearDraftTailLocked" not in begin),
     ("Escape cancels cache and tasks", "clearDraftTailLocked()" in block(session, "func cancel()") and "session?.cancel()" in block(app_source, "private func discard()")),
-    ("ending waits for capture before finish", block(app_source, "private func end()").index("self.recorder.end()") < block(app_source, "private func end()").index("s.finish()")),
-    ("Enter waits for checked finish and confirmed delivery", block(app_source, "private func end()").index("s.finish()") < block(app_source, "private func end()").index("self.finishEnter(gen: gen, wordsIn: inserted && !(long && s.endingLost))")),
+    ("ending waits for capture before finish", "recorder.end()" in mic_tail and ending.index("self.finishMicTail(") < ending.index("s.finish()")),
+    ("Enter waits for checked finish and confirmed delivery", block(app_source, "private func end(at").index("s.finish()") < block(app_source, "private func end(at").index("self.finishEnter(gen: gen, wordsIn: inserted && deliveryVerified && !s.endingLost && !newer && !text.isEmpty, checked: text)")),
     ("tail work never publishes draft or check", all(term not in block(session, "private func prepareDraftTail(") for term in ["onDraft?", "onCheck?", "pieces.append("])),
     ("tail staging never starts inference or an asynchronous job", all(term not in block(session, "private func prepareDraftTail(") for term in ["whisperText", "Task.detached", "Task {", "gate.acquire"])),
     ("tail staging never seals cleanup", "cleanupSealed = true" not in block(session, "private func prepareDraftTail(")),
     ("no speculative task can be orphaned at stop", all(term not in session for term in ["draftTailTask", "draftTailID", "draftTailText", "priority: .utility", "preempt:"])),
-    ("final check is awaited directly", "tail = try await Transcriber.whisperText(whisper, finalAudio" in finish_source),
+    ("final check is awaited directly", "let heard = try await Transcriber.whisperText(whisper, finalAudio" in finish_source),
+    ("Whisper disables the one-second clip on a filler recheck only", "if recheckingFiller { options.windowClipTime = 0 }" in transcriber_source),
     ("final gate wait and outcome logged including retry", 'ending check: in line \(inLine)ms outcome=\(endingOutcome)' in transcriber_source and 'ending check retry: in line \(retryInLine)ms outcome=\(endingOutcome)' in transcriber_source),
     ("foreground audio selection seals cleanup", "cleanupSealed = true" in finish_source),
     ("ordinary checks clear staged audio before inference", "lock.withLock { clearDraftTailLocked() }" in block(session, "func stream(_ chunker:")),
@@ -161,17 +176,18 @@ wiring_checks += [
     ("default-on setting passed independently of draft mode", 'config.fasterFinish != false { s.fastFinisher = parakeet }' in transcriber_source),
     ("fast engine loads for default-on finish", 'config.fasterFinish != false { await loadDraftEngine() }' in transcriber_source),
     ("fast finish shares sealed final audio", 'Transcriber.parakeetText(fastFinisher, finalAudio)' in finish_source),
-    ("same names and ums pipeline after either engine", all(term in block(app_source, "private func end()") for term in ['raw = self.names.apply(raw)', 'Fillers.strip(raw)', 's.finish()'])),
+    ("same names and ums pipeline after either engine", all(term in block(app_source, "private func end(at") for term in ['raw = self.names.apply(raw)', 'Fillers.strip(raw)', 's.finish()'])),
     ("draft callbacks serialize edit and bookkeeping", 'self.edits.enqueue { await self.draft(i, t, from: s) }' in app_source and 'self.edits.enqueue { await self.check(r, t, from: s) }' in app_source),
-    ("capture stops independently of edit queue", block(app_source, "private func end()").index('self.recorder.end()') < block(app_source, "private func end()").index('await self.edits.enqueue')),
+    ("capture stops independently of edit queue", "recorder.end()" in mic_tail and ending.index("self.finishMicTail(") < ending.index("await self.edits.enqueue")),
     ("confirmed edits await off-main reads", 'await EditWait.confirm' in insert_source and 'Task.detached(priority: .userInitiated)' in block(insert_source, 'private static func confirm(')),
     ("edit pacing never sleeps the main thread", 'usleep(' not in insert_source),
     ("deferred correction revokes on send and newer press", all(term in block(app_source, "private func swapEnding(") for term in ['!start.sent', 'self.delivery == d.generation'])),
-    ("suspended final delivery revokes on a sent Enter", 'self.enterRevision == endingEnterRevision' in block(app_source, "private func end()")),
+    ("suspended final delivery revokes on a sent Enter", 'self.enterRevision == endingEnterRevision' in block(app_source, "private func end(at")),
     ("waiting short delivery cannot overlap new recording", 'self.session == nil && self.delivery == gen' in block(app_source, "private func checkWaiting(")),
 ]
-end_source = block(app_source, "private func end()")
+end_source = block(app_source, "private func end(at")
 queued_finish = end_source[end_source.index("await self.edits.enqueue"):]
+enter_tap = (ROOT / "Sources/RedpenVoice/EnterSendTap.swift").read_text()
 wiring_checks += [
     ("discard considers unconfirmed and partial attempts", "d.typedAny || d.deliveryUncertain" in block(app_source, "private func discard()")),
     ("discard proves uncertain draft before removal", "reconcileLateDraft(d)" in block(app_source, "private func removeDrafts(") and "guard d.lateDraft == nil else { return false }" in app_source),
@@ -181,7 +197,8 @@ wiring_checks += [
     ("queued finish revalidates tap before editing", "guard self.deliveries.waitForTap(after: gen) <= 0" in queued_finish),
     ("Paste last serialized and revalidates generation", "edits.enqueue" in block(app_source, "private func pasteLastNow(") and "self.delivery == gen" in block(app_source, "private func pasteLastNow(")),
     ("waiting timer coalesces pending edit jobs", "!self.waitingCheckPending" in block(app_source, "private func holdForClick(")),
-    ("Return and backstop respect same posting boundary", "EditBoundary.shared.sendWhenSafe" in (ROOT / "Sources/RedpenVoice/EnterSendTap.swift").read_text()),
+    ("deferred Return validates at its posting boundary", "EditBoundary.shared.sendWhenSafe" in block(enter_tap, "private func send(") and "valid()" in block(enter_tap, "private func send(")),
+    ("both short and extended timers drop an expired Return", all(block(enter_tap, method).count("$0.dropAtDeadline(") == 2 for method in ["private func receive(", "func waitLonger("])),
     ("Enter override invalidates ending across cleanup waits", end_source.index("let endingEnterRevision = enterRevision") < end_source.index("s.finish()") and "var newer = self.delivery != gen || self.enterRevision != endingEnterRevision" in queued_finish),
     ("main hardware check asynchronously awaits listener", "await DraftSafety.resolveHardwareAsync" in block(app_source, "private func draftQuiet(") and "await DraftSafety.resolveHardwareAsync" in block(app_source, "private static func userQuietSinceAsync(")),
 ]
@@ -197,7 +214,7 @@ wiring_checks += [
     ("own temporary deletion is not mistaken for a send", "self.sameStartContext(start)" in block(app_source, "private func swapEnding(") and "!self.wasSent(start)" not in block(app_source, "private func swapEnding(") and "focusedStart(start, duringOwnEdit: true)" in block(app_source, "private func finishLongDrafts(")),
     ("take-back proves unique span and selected range", all(x in block(insert_source, "static func takeBack(_") for x in ["FinishInBox.span", "exactRange: owned", "selectedRange(el) == edit.range", "FinishInBox.exact(before, $0)"])),
     ("confirmation remembers any partial arrival", "observedInsertion = true" in block(insert_source, "private static func confirm(") and "!observedInsertion" in block(insert_source, "static func finishingText(")),
-    ("finishing insertion cannot erase a user selection", "if found.length > 0" in block(insert_source, "static func finishingText(") and "positionAfter(found, expected: before" in block(insert_source, "static func finishingText(")),
+    ("finishing insertion cannot erase a user selection", "if let found = range, found.length > 0" in block(insert_source, "static func finishingText(") and "positionAfter(found, expected: before" in block(insert_source, "static func finishingText(")),
     ("paste notice has no timer", "hud.show(text, level: false)" in block(app_source, "private func keepForPaste(") and "asyncAfter" not in block(app_source, "private func keepForPaste(")),
     ("paste notice dismisses on input and new recording", "dismissPasteNotice()" in begin and "dismissPasteNotice()" in block(app_source, "private func escapePressed(") and block(app_source, "private func installWatches()").count("dismissPasteNotice()") == 3),
     ("Fn companion never marks starting box edited", "DraftInput.isTalkKey(Int(e.keyCode)" in block(app_source, "private func installWatches()") and "code == 179" in block(hold_source, "private func key(")),
@@ -211,13 +228,22 @@ wiring_checks += [
     ("in-flight completion exemption is only on insertion", "completingDraft: true" in block(app_source, "private func typeDraft(") and app_source.count("completingDraft: true") == 1),
     ("posted prefix uses exact count", "text: padded, postedUTF16: typedCount" in insert_source),
     ("hidden idle orders out", "panel.orderOut(nil)" in block(hud_source, "func rest()")),
-    ("stopped caption is empty", 'box.message = ""' in block(hud_source, "func stoppedTyping(")),
+    ("stopped caption identifies why typing stopped", all(term in block(hud_source, "func stoppedTyping(") for term in ["captionText = line", "box.message = line"])),
     ("keep bar preference saved without replacing other config", "saved.keepBarOnScreen = on; saved.save()" in app_source),
+    ("hands-free reaches every successful draft completion",
+     block(app_source, "private func finishInStartBox(").count("hud.hide(handsFree: d.handsFree)") == 1
+     and block(app_source, "private func finishDrafts(").count("hud.hide(handsFree: d.handsFree)") == 1
+     and block(app_source, "private func finishLongDrafts(").count("hud.hide(handsFree: d.handsFree)") == 1
+     and block(app_source, "private func finishInStartBox(").count("hud.hide()") == 0
+     and block(app_source, "private func finishLongDrafts(").count("hud.hide()") == 0
+     and block(app_source, "private func finishDrafts(").count("hud.hide()") == 1
+     and "myDrafting?.handsFree = handsFree" in ending),
 ]
 for name, passed in wiring_checks:
     if not passed:
         raise AssertionError(name)
 print(f"{len(wiring_checks)} startup source contracts passed (not screen-pixel or hardware proof)", flush=True)
+subprocess.run([sys.executable, str(ROOT / "tools/check-dead-mic.py")], cwd=ROOT, check=True)
 
 stubs = r'''
 import AVFoundation
@@ -258,7 +284,11 @@ enum FakeASR {
     static let lock = NSLock()
     static var calls = 0
     static var whisperAudio: [[Float]] = []
+    static var lastWhisperDecodeCount = 0
+    static var lastEndingPrompt: String?
+    static var endingError: Error?
     static var fastAudio: [[Float]] = []
+    static var fastText: String?
     static var fastDelay = 0
     static var fastFails = false
     static var fastEmpty = false
@@ -280,12 +310,19 @@ enum Transcriber {
     static var lastJob = 10.0
     static func prompt(_ hints: String, _ previous: String?) -> String { hints }
     static func whisperText(_ w: WhisperKit, _ a: [Float], prompt: String? = nil,
-                            endingOutcome: Int? = nil) async throws -> String {
+                            endingOutcome: Int? = nil, recheckingFiller: Bool = false,
+                            onPadding: ((Int) -> Void)? = nil) async throws -> String {
+        guard !a.isEmpty, let decodeAudio = whisperInput(a, recheckingFiller: recheckingFiller) else { return "" }
         let inLine = try await gate.acquire()
         if let endingOutcome { Log.note("ending check: in line \(inLine)ms outcome=\(endingOutcome)") }
         do {
             try Task.checkCancellation()
-            FakeASR.lock.withLock { FakeASR.calls += 1; FakeASR.whisperAudio.append(a) }
+            onPadding?(decodeAudio.count - a.count)
+            FakeASR.lock.withLock {
+                FakeASR.calls += 1; FakeASR.whisperAudio.append(a)
+                FakeASR.lastWhisperDecodeCount = decodeAudio.count
+                if endingOutcome != nil { FakeASR.lastEndingPrompt = prompt }
+            }
             if FakeASR.delay > 0 {
                 if FakeASR.ignoreCancellation {
                     let delay = FakeASR.delay
@@ -295,7 +332,10 @@ enum Transcriber {
                 else { try await Task.sleep(for: .milliseconds(FakeASR.delay)) }
             }
             if !FakeASR.ignoreCancellation { try Task.checkCancellation() }
-            let text = try FakeASR.read(a)
+            if endingOutcome != nil, let error = FakeASR.endingError { throw error }
+            // WhisperKit's ordinary one-second end clip prevents decoding tails this short.
+            let text = try decodeAudio.count <= Chunker.rate && !recheckingFiller ? ""
+                : Silence.clean(FakeASR.read(a), peak: a.map { abs($0) }.max() ?? 0)
             await gate.release()
             return text
         } catch { await gate.release(); throw error }
@@ -304,8 +344,9 @@ enum Transcriber {
         FakeASR.lock.withLock { FakeASR.fastAudio.append(a) }
         if FakeASR.fastDelay > 0 { try await Task.sleep(for: .milliseconds(FakeASR.fastDelay)) }
         if FakeASR.fastFails { throw NSError(domain: "synthetic-fast", code: 1) }
-        return FakeASR.fastEmpty ? "" : try FakeASR.read(a)
+        return FakeASR.fastEmpty ? "" : try FakeASR.fastText ?? FakeASR.read(a)
     }
+    __PRODUCTION_WHISPER_INPUT__
     __PRODUCTION_GATE__
     static let gate = Gate()
     final class Once {
@@ -326,6 +367,8 @@ enum CGEventType: Hashable { case keyDown, leftMouseDown, rightMouseDown }
 enum CGEventSource {
     enum State { case hidSystemState }
     static var times: [CGEventType: Double] = [:]
+    static var counters: [CGEventType: UInt64] = [:]
+    static func counterForEventType(_ state: State, eventType: CGEventType) -> UInt64 { counters[eventType] ?? 0 }
     static func secondsSinceLastEventType(_ state: State, eventType: CGEventType) -> Double {
         times[eventType].map { ProcessInfo.processInfo.systemUptime - $0 } ?? .infinity
     }
@@ -387,8 +430,10 @@ enum Insert {
     enum PasteShape { case whole, append }
     struct PasteResult { let landed: Bool; var posted = false }
     static var finishLeftNothing = false
-    static var pendingEdit: (element: AXUIElement, before: String, range: NSRange, inserted: String, expected: String)?
-    static func pasteContext(_ e: AXUIElement) -> [String] { ["same chat"] }
+    static var finishVerified = false, finishUncertain = false
+    typealias ExpectedEdit = (element: AXUIElement, before: String, range: NSRange, inserted: String, expected: String)
+    static var context = ["same chat"]
+    static func pasteContext(_ e: AXUIElement) -> [String] { context }
     static func paste(_ words: String, shape: PasteShape, while still: () -> Bool) async -> PasteResult {
         guard still() else { return .init(landed: false) }
         pasteCalls += 1; box += words
@@ -402,18 +447,20 @@ enum Insert {
     static func wakeElectron(_ e: AXUIElement) {}
     static func fit(_ text: String, in e: AXUIElement) -> String { text }
     static func spaced(_ text: String, before e: AXUIElement) -> String { text }
-    static func remember(_ text: String) {}
+    static var last: (text: String, element: AXUIElement, context: [String], expected: String, range: NSRange, at: Date)?
+    static var lastDictation: Int?
+    static var typedSince = false
     static func landed(in e: AXUIElement, before: String) async -> Bool { box != before }
     static var canConfirm = true
     static var onConfirm: (() -> Void)?
     static var lastEdit: (element: AXUIElement, before: String, range: NSRange, replacement: String)?
-    static func reset(_ value: String) { CGEventSource.times = [:]; box = value; deleted = 0; typed = ""; attempts = 0; canConfirm = true; onConfirm = nil; onTypeChunk = nil; axAccepts = false; axNoEffect = false; typedSome = false; typedCount = 0; dropTyping = false; partialTyping = false; pasteCalls = 0; cursorOverride = nil; cursorAccepts = true; cursorNoEffect = false; focusIsOriginal = true; onCursorSet = nil }
+    static func reset(_ value: String) { CGEventSource.times = [:]; CGEventSource.counters = [:]; last = nil; lastDictation = nil; typedSince = false; context = ["same chat"]; box = value; deleted = 0; typed = ""; attempts = 0; canConfirm = true; onConfirm = nil; onTypeChunk = nil; axAccepts = false; axNoEffect = false; typedSome = false; typedCount = 0; dropTyping = false; partialTyping = false; pasteCalls = 0; cursorOverride = nil; cursorAccepts = true; cursorNoEffect = false; focusIsOriginal = true; onCursorSet = nil }
     static func value(_ e: AXUIElement) -> String? { box }
     static func selectedRange(_ e: AXUIElement) -> NSRange? { cursorOverride ?? NSRange(location: box.utf16.count, length: 0) }
     static func focusedElement() -> (AXUIElement, Int)? { focusIsOriginal ? (element, 1) : nil }
     static var axMemory = InsertMemory()
     static func axApp(_ pid: Int) -> InsertMemory.App { .init(pid: pid, launched: 1) }
-    static func forgetLast() {}
+    static func forgetLast() { last = nil }
     static func backspace(_ count: Int, while still: () async -> Bool) async -> Int {
         attempts += 1
         var n = 0
@@ -430,10 +477,8 @@ enum Insert {
         return n
     }
     static func type(_ text: String, while still: () async -> Bool) async -> Bool {
-        let units = Array(text.utf16)
-        for from in stride(from: 0, to: units.count, by: 20) {
+        for part in typingChunks(text) {
             guard await still() else { return false }
-            let part = Array(units[from..<min(from + 20, units.count)])
             let posted = String(decoding: part, as: UTF16.self)
             typed += posted
             if !dropTyping {
@@ -486,6 +531,162 @@ final class Calls: @unchecked Sendable {
         while !test(), Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
         return test()
     }
+    @MainActor static func endingReviewChecks() async throws {
+        // Reviewers' synthesized words, stored as 16 kHz mono signed 16-bit little-endian PCM.
+        let fixtures = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+        func readPCM(_ name: String) throws -> [Float] {
+            let bytes = try Data(contentsOf: fixtures.appendingPathComponent(name))
+            return stride(from: 0, to: bytes.count, by: 2).map { index in
+                let bits = UInt16(bytes[index]) | (UInt16(bytes[index + 1]) << 8)
+                return Float(Int16(bitPattern: bits))
+            }
+        }
+        func scaled(_ pcm: [Float], to peak: Float) -> [Float] {
+            let scale = peak / pcm.map { abs($0) }.max()!
+            return pcm.map { $0 * scale }
+        }
+        let yeah = try readPCM("ending-yeah.s16le")
+        let tuesday = try readPCM("ending-tuesday.s16le")
+        let word = scaled(yeah, to: 0.032)
+        check("review spoken fixture length", word.count == 10_105)
+        let failure = NSError(domain: "synthetic-verifier", code: 1)
+        defer {
+            FakeASR.fastText = nil; FakeASR.endingError = nil
+            FakeASR.delay = 0; FakeASR.ignoreCancellation = false
+        }
+
+        func checkedHead(seconds: Int, enableFast: Bool, pauseSamples: Int = Chunker.rate,
+                         pauseSeconds: Double = 0.5) async throws -> (Transcriber.Session, Int) {
+            let ending = Transcriber.Session(whisper: WhisperKit())
+            if enableFast { ending.fastFinisher = AsrManager() }
+            FakeASR.text = "Checked head."
+            let loud: [Float] = (0..<(seconds * Chunker.rate)).map { Float(sin(Double($0) * 0.05)) * 0.4 }
+            push(loud + [Float](repeating: 0, count: pauseSamples), to: ending)
+            ending.stream(Chunker(maxSeconds: 35, pauseSeconds: pauseSeconds))
+            check("review has a checked \(seconds)s head", try await until { ending.written.count == 1 })
+            let cut = FakeASR.lock.withLock { FakeASR.whisperAudio.last!.count }
+            return (ending, cut)
+        }
+
+        for (seconds, enabled) in [(5, true), (5, false), (30, true)] {
+            let (ending, cut) = try await checkedHead(seconds: seconds, enableFast: enabled)
+            push(word, to: ending)
+            let tail = Array(ending.recorded[cut...])
+            FakeASR.fastText = "Yeah."; FakeASR.text = "Yeah."
+            let beforeFast = FakeASR.lock.withLock { FakeASR.fastAudio.count }
+            let beforeWhisper = FakeASR.count
+            let beforeLog = Log.recorded.count
+            let result = try await ending.finish()
+            let expectedFast = enabled && seconds == 5
+            let exactCalls = FakeASR.lock.withLock {
+                FakeASR.fastAudio.dropFirst(beforeFast).elementsEqual(expectedFast ? [tail] : [])
+                && FakeASR.whisperAudio.dropFirst(beforeWhisper).elementsEqual([tail])
+            }
+            check("review soft word after \(seconds)s fast=\(enabled) reaches engine", exactCalls && result == "Checked head. Yeah." && !ending.endingLost)
+            let logs = Log.recorded.dropFirst(beforeLog).filter { $0.hasPrefix("ending tail check:") }
+            check("review soft word after \(seconds)s logs measured levels", logs.count == 1 && logs[0].contains(" peak=0.032000 rms="))
+            ending.cancel()
+        }
+
+        // Match the exact checked tail that CPU Parakeet decoded in review, including 0.780 s of pad.
+        for (text, pcm, verify, seconds, rms) in [
+            ("Yeah.", yeah, true, "1.412", "0.001140"),
+            ("Tuesday", tuesday, false, "1.546", "0.001312"),
+        ] {
+            let (ending, cut) = try await checkedHead(seconds: 5, enableFast: true)
+            let quietWord = scaled(pcm, to: 0.0029)
+            push(quietWord, to: ending)
+            let exactTail = [Float](repeating: 0, count: 12_480) + quietWord
+            check("review low-level \(text) matches checked PCM", ending.recorded[cut...].elementsEqual(exactTail))
+            FakeASR.fastText = text; FakeASR.text = verify ? text : ""
+            let beforeFast = FakeASR.lock.withLock { FakeASR.fastAudio.count }
+            let beforeWhisper = FakeASR.count
+            let beforeLog = Log.recorded.count
+            let result = try await ending.finish()
+            let exactCalls = FakeASR.lock.withLock {
+                FakeASR.fastAudio.dropFirst(beforeFast).elementsEqual([exactTail])
+                && FakeASR.whisperAudio.dropFirst(beforeWhisper).elementsEqual(verify ? [exactTail] : [])
+            }
+            check("review low-level \(text) reaches engine and lands", exactCalls && result == "Checked head. " + text && !ending.endingLost)
+            let logs = Log.recorded.dropFirst(beforeLog).filter { $0.hasPrefix("ending tail check:") }
+            let recheck = verify ? "confirmed recheck_s=\(seconds)" : "none recheck_s=0.000"
+            check("review low-level \(text) logs levels and action", logs.count == 1
+                  && logs[0].contains("tail_s=\(seconds) peak=0.002900 rms=\(rms) ")
+                  && logs[0].hasSuffix("action=keep recheck=\(recheck) pad_s=0.000"))
+            ending.cancel()
+        }
+
+        for (name, candidate, answer, expected) in [
+            ("subsecond Yeah is decoded", "Yeah.", "Yeah.", "Yeah."),
+            ("MMM confirms fast spelling", "Mm-hmm.", "MMM", "Mm-hmm."),
+            ("Yes confirms fast word", "Yeah.", "Yes.", "Yeah."),
+            ("empty verifier drops subsecond filler", "Yeah.", "", ""),
+        ] {
+            let (ending, cut) = try await checkedHead(seconds: 5, enableFast: true,
+                                                      pauseSamples: 6_400, pauseSeconds: 0.2)
+            push(Array(word.prefix(10_105 - (ending.recorded.count - cut))), to: ending)
+            let tail = Array(ending.recorded[cut...])
+            check("review \(name) has a 0.632s tail", tail.count == 10_105)
+            FakeASR.fastText = candidate; FakeASR.text = answer
+            let beforeWhisper = FakeASR.count
+            let beforeLog = Log.recorded.count
+            let result = try await ending.finish()
+            check("review \(name) output",
+                  ending.lastTail == expected && result == (expected.isEmpty ? "Checked head." : "Checked head. " + expected))
+            check("review \(name) verifies the original short audio", FakeASR.lock.withLock {
+                FakeASR.whisperAudio.dropFirst(beforeWhisper).elementsEqual([tail])
+                && FakeASR.lastWhisperDecodeCount == tail.count
+            })
+            let logs = Log.recorded.dropFirst(beforeLog).filter { $0.hasPrefix("ending tail check:") }
+            let recheck = expected.isEmpty ? "dropped" : "confirmed"
+            check("review \(name) logs recheck and length", logs.count == 1
+                  && logs[0].hasSuffix("recheck=\(recheck) recheck_s=0.632 pad_s=0.000"))
+            ending.cancel()
+        }
+
+        FakeASR.text = "Yes."
+        let ordinary = try await Transcriber.whisperText(WhisperKit(), word)
+        check("ordinary short Whisper decodes through padding and retains the default end clip",
+              ordinary == "Yes." && FakeASR.lock.withLock { FakeASR.lastWhisperDecodeCount == 20_000 })
+
+        let whole = Transcriber.Session(whisper: WhisperKit())
+        whole.fastFinisher = AsrManager()
+        push(word, to: whole)
+        FakeASR.fastText = "Yeah."; FakeASR.text = ""
+        let beforeWhole = FakeASR.count
+        let wholeText = try await whole.finish()
+        check("review whole Yeah survives empty Whisper", wholeText == "Yeah." && FakeASR.count == beforeWhole)
+        whole.cancel()
+
+        for (name, error) in [("engine error", failure as Error), ("cancellation", CancellationError()), ("Escape", failure)] {
+            let (ending, cut) = try await checkedHead(seconds: 5, enableFast: true)
+            let extra = 23_040 - (ending.recorded.count - cut)
+            push(noise(342, extra), to: ending)
+            FakeASR.fastText = "Yes."; FakeASR.endingError = error
+            let beforeWhisper = FakeASR.count
+            let beforeLog = Log.recorded.count
+            if name == "Escape" {
+                FakeASR.delay = 100; FakeASR.ignoreCancellation = true
+                let finishing = Task { try await ending.finish() }
+                check("review verifier in flight before Escape", try await until { FakeASR.count > beforeWhisper })
+                ending.cancel()
+                do { _ = try await finishing.value; check("review Escape discards fast candidate", false) }
+                catch { check("review Escape discards fast candidate", error is CancellationError && ending.lastTail.isEmpty) }
+            } else if name == "cancellation" {
+                do { _ = try await ending.finish(); check("review cancelled verifier discards fast candidate", false) }
+                catch { check("review cancelled verifier discards fast candidate", error is CancellationError && ending.lastTail.isEmpty) }
+            } else {
+                let result = try await ending.finish()
+                check("review verifier error keeps fast Yes", result == "Checked head. Yes." && !ending.endingLost && FakeASR.count == beforeWhisper + 1)
+                let logs = Log.recorded.dropFirst(beforeLog).filter { $0.hasPrefix("ending tail check:") }
+                check("review verifier error logs one keep for 1.440s", logs.count == 1
+                      && logs[0].contains("tail_s=1.440 ")
+                      && logs[0].hasSuffix("fast_words=1 filler=1 action=keep recheck=error recheck_s=1.440 pad_s=0.000"))
+            }
+            FakeASR.endingError = nil
+            ending.cancel()
+        }
+    }
     @MainActor static func main() async throws {
         // Real caret and take-back adapters, using inert AX setters and readbacks.
         let caretBox = "Mine. Voice words My tail."
@@ -517,6 +718,26 @@ final class Calls: @unchecked Sendable {
         Insert.reset(caretBox); Insert.axAccepts = true
         let sentBack = await Insert.takeBack(" Voice words", expectedBox: caretBox, from: Insert.element, while: { false })
         check("take-back adapter never deletes after send", !sentBack && Insert.box == caretBox)
+        // User-facing Take back records the actual foreground edit. Duplicate words are safe
+        // only at the original UTF-16 range, in the same field, document and caret position.
+        for change in ["none", "caret", "document", "field"] {
+            Insert.reset("same 🐝 ")
+            Insert.axAccepts = true; Insert.axNoEffect = true
+            let wrote = await Insert.finishingText("same", while: { true })
+            check("take-back records the foreground edit", wrote && Insert.box == "same 🐝 same" && Insert.last?.range == NSRange(location: 8, length: 4))
+            switch change {
+            case "caret": Insert.cursorOverride = NSRange(location: 4, length: 0)
+            case "document": Insert.context = ["another chat"]
+            case "field": Insert.focusIsOriginal = false
+            default: break
+            }
+            let answer = await Insert.undoLast()
+            if change == "none" {
+                check("take-back deletes the recorded duplicate through keys", answer == nil && Insert.box == "same 🐝 " && Insert.deleted == 4)
+            } else {
+                check("take-back preserves duplicate after " + change + " changes", answer != nil && Insert.box == "same 🐝 same" && Insert.deleted == 0)
+            }
+        }
         // An app that accepts the Accessibility insert and does nothing is remembered after two misses in a row:
         // live pieces then skip the attempt and are typed directly. The whole-dictation path still tries it.
         Insert.axMemory = InsertMemory()
@@ -544,6 +765,13 @@ final class Calls: @unchecked Sendable {
         Insert.reset("old")
         let typed = await Insert.finishingText(" complete", while: { true })
         check("finishing adapter landed typing never pastes", typed && Insert.pasteCalls == 0 && Insert.box == "old complete")
+        Insert.reset("old "); Insert.axCalls = 0
+        let multiline = "First line.\n\nSecond line."
+        let formatted = await Insert.finishingText(multiline, while: { true })
+        check("one multiline paste, no typed key or AX insert",
+              formatted && Insert.finishVerified && Insert.box == "old " + multiline &&
+              Insert.pasteCalls == 1 && Insert.typed.isEmpty && Insert.axCalls == 0)
+
         Insert.reset("old")
         Insert.cursorOverride = NSRange(location: 0, length: 3)
         let selection = await Insert.finishingText(" complete", while: { true })
@@ -566,7 +794,11 @@ final class Calls: @unchecked Sendable {
         }
         let delayed = await Insert.finishingText(" complete", while: { true })
         await late.value
-        check("finishing adapter late arrival vetoes paste", !delayed && Insert.pasteCalls == 0 && Insert.box == "old complete")
+        check("finishing adapter confirms exact late arrival without pasting", delayed && Insert.finishVerified && !Insert.finishUncertain && Insert.pasteCalls == 0 && Insert.box == "old complete")
+        Insert.reset("old")
+        Insert.onConfirm = { Insert.focusIsOriginal = false }
+        let moved = await Insert.finishingText(" complete", while: { true })
+        check("finishing adapter can confirm its original box after focus moved", moved && Insert.finishVerified && !Insert.finishUncertain && Insert.pasteCalls == 0)
         Insert.reset("old")
         Insert.dropTyping = true
         var owns = true
@@ -716,8 +948,8 @@ final class Calls: @unchecked Sendable {
         }
         Insert.onConfirm = nil; Insert.onTypeChunk = nil
 
-        // Both second Enter and cap wait only for the posting transaction, not AX confirmation.
-        for reason in ["second Enter", "Enter cap", "backstop"] {
+        // A second Enter and a verified release wait until the current edit finishes posting.
+        for reason in ["second Enter", "verified Return"] {
             Insert.reset("wrong")
             var returned = false
             Insert.onTypeChunk = {
@@ -729,6 +961,33 @@ final class Calls: @unchecked Sendable {
             check("\(reason) sends at safe boundary", returned)
         }
         Insert.onTypeChunk = nil; Insert.onConfirm = nil
+
+        // An expired automatic Return must not turn into a send. A confirmed ending just before
+        // that deadline can wait for the editor, provided it still owns the same field and caret.
+        for elapsed in [EnterSend.cap, EnterSend.cap + EnterSend.backstop] {
+            var expired = EnterSend()
+            expired.arm(now: 1)
+            _ = expired.keyDown(code: 36, flags: 0, own: false, repeated: false, now: 1)
+            check("expired held Enter cannot post", expired.dropAtDeadline(id: 1, now: 1 + elapsed) && expired.release(id: 1) == nil)
+        }
+        var nearCap = EnterSend()
+        nearCap.arm(now: 1)
+        _ = nearCap.keyDown(code: 36, flags: 0, own: false, repeated: false, now: 1)
+        check("verified ending extends the same pending Enter", nearCap.waitLonger(id: 1, now: 5.99) && !nearCap.dropAtDeadline(id: 1, now: 6.01))
+        Insert.reset("Complete words.")
+        let field = Insert.returnField()
+        let target = Insert.verifiedReturnTarget("Complete words.")
+        check("verified Return has full words at caret", field() && target?() == true)
+        Insert.cursorOverride = NSRange(location: 0, length: 0)
+        check("moving the caret invalidates a waiting Return", target?() == false && Insert.verifiedReturnTarget("Complete words.") == nil)
+        Insert.cursorOverride = nil; Insert.context = ["another chat"]
+        check("switching documents invalidates a waiting Return", !field() && target?() == false)
+        Insert.context = ["same chat"]; Insert.box = "Complete"
+        check("partial delivery has no Return destination", target?() == false && Insert.verifiedReturnTarget("Complete words.") == nil)
+        Insert.box = "Complete words."; Insert.focusIsOriginal = false
+        check("switching fields invalidates a waiting Return", !field() && target?() == false)
+        Insert.focusIsOriginal = true
+        check("the same verified target releases just once", target?() == true && nearCap.release(id: 1) == 36 && nearCap.release(id: 1) == nil)
 
         // The async listener grace catches held Enter; unknown typing and clicks still fail closed.
         var listenerReads = 0
@@ -868,6 +1127,64 @@ final class Calls: @unchecked Sendable {
         check("fast ending preserves checked head and joins new tail", joinedResult == "Whisper checked head. Fast complete tail.")
         check("fast input starts at exact committed boundary", FakeASR.lock.withLock { FakeASR.fastAudio.last == Array((headAudio + newTail).dropFirst(checkedSamples)) })
         joinedFast.cancel()
+
+        // Actual checked-head sessions. The synthetic engine answers are deliberately different.
+        for (name, addedAudio, enabled, fastText, whisperText, action, fastCalls, whisperCalls, expected) in [
+            ("silence", [Float](repeating: 0, count: 1024), true, "Yeah.", "Yeah.", "skip", 0, 0, ""),
+            ("below digital silence floor", [Float](repeating: 0.00009, count: 1024), false, "Yeah.", "Yeah.", "skip", 0, 0, ""),
+            ("low noise", noise(336, 1024).map { $0 * 0.012 }, true, "Yeah.", "", "whisper", 1, 1, ""),
+            ("Whisper silence", noise(337, 3200), true, "yEaH!", "", "whisper", 1, 1, ""),
+            ("Whisper confirms", noise(338, 3200), true, "yEaH!", "Yeah.", "keep", 1, 1, "yEaH!"),
+            ("Whisper cleans", noise(339, 3200), true, "yEaH!", "[Silence]", "whisper", 1, 1, ""),
+            ("fast phrase", noise(340, 3200), true, "Yeah, send it.", "No.", "keep", 1, 0, "Yeah, send it."),
+            ("slow engine", noise(341, 3200), false, "", "So, yeah.", "whisper", 0, 1, "So, yeah."),
+        ] {
+            let ending = Transcriber.Session(whisper: WhisperKit())
+            ending.drafter = AsrManager()
+            if enabled { ending.fastFinisher = AsrManager() }
+            ending.hints = "ending prompt"
+            FakeASR.text = "Checked head."
+            ending.streamDrafts(); ending.stream(Chunker())
+            push(headAudio, to: ending)
+            check("tail \(name) has a checked head", try await until { ending.written.count == 1 })
+            let cutSamples = FakeASR.lock.withLock { FakeASR.whisperAudio.last!.count }
+            push(addedAudio, to: ending)
+            let tailPCM = Array((headAudio + addedAudio).dropFirst(cutSamples))
+            FakeASR.fastText = fastText
+            FakeASR.text = whisperText
+            let beforeFast = FakeASR.lock.withLock { FakeASR.fastAudio.count }
+            let beforeWhisper = FakeASR.count
+            let beforeLog = Log.recorded.count
+            let result = try await ending.finish()
+            let actualFast = FakeASR.lock.withLock { Array(FakeASR.fastAudio.dropFirst(beforeFast)) }
+            let actualWhisper = FakeASR.lock.withLock { Array(FakeASR.whisperAudio.dropFirst(beforeWhisper)) }
+            check("tail \(name) exact engine calls and PCM",
+                  actualFast == Array(repeating: tailPCM, count: fastCalls)
+                  && actualWhisper == Array(repeating: tailPCM, count: whisperCalls))
+            check("tail \(name) output and piece",
+                  ending.lastTail == expected && result == (expected.isEmpty ? "Checked head." : "Checked head. " + expected))
+            if whisperCalls != 0 {
+                check("tail \(name) ordinary Whisper prompt", FakeASR.lock.withLock { FakeASR.lastEndingPrompt == "ending prompt" })
+            }
+            let logs = Log.recorded.dropFirst(beforeLog).filter { $0.hasPrefix("ending tail check:") }
+            let seconds = String(format: "%.3f", Double(tailPCM.count) / Double(Chunker.rate))
+            let filler = fastCalls == 1 && whisperCalls == 1
+            let words = filler ? 1 : (fastCalls == 1 ? 3 : 0)
+            let peak = String(format: "%.6f", Double(tailPCM.map { abs($0) }.max() ?? 0))
+            let recheck = filler ? (expected.isEmpty ? "dropped" : "confirmed") : "none"
+            let recheckSeconds = filler ? seconds : "0.000"
+            let padSamples = whisperCalls == 1 && !filler && tailPCM.count <= Chunker.rate ? 20_000 - tailPCM.count : 0
+            let padSeconds = String(format: "%.3f", Double(padSamples) / Double(Chunker.rate))
+            check("tail \(name) one numeric decision log",
+                  logs.count == 1
+                  && logs[0].hasPrefix("ending tail check: speech=\(action == "skip" ? 0 : 1) tail_s=\(seconds) peak=\(peak) ")
+                  && logs[0].range(of: #" rms=[0-9]+\.[0-9]{6} "#, options: .regularExpression) != nil
+                  && logs[0].hasSuffix("fast_words=\(words) filler=\(filler ? 1 : 0) action=\(action) recheck=\(recheck) recheck_s=\(recheckSeconds) pad_s=\(padSeconds)"))
+            FakeASR.fastText = nil
+            ending.cancel()
+        }
+        try await endingReviewChecks()
+
         let cancelledFast = Transcriber.Session(whisper: WhisperKit())
         cancelledFast.fastFinisher = AsrManager(); push(fastPCM, to: cancelledFast)
         FakeASR.fastDelay = 100
@@ -881,7 +1198,8 @@ final class Calls: @unchecked Sendable {
 
         // Tail staging must never put non-cooperative inference ahead of foreground work.
         Transcriber.lastJob = 0
-        let tailAudio = noise(992, 8000) + [Float](repeating: 0, count: 8000)
+        // Exercise ordinary decoding and keep the one-second no-decode boundary in its own check.
+        let tailAudio = noise(992, 8000) + [Float](repeating: 0, count: 8_160)
         func staged(_ session: Transcriber.Session) async throws -> Bool {
             let logStart = Log.recorded.count
             session.drafter = AsrManager()
@@ -1237,10 +1555,16 @@ with tempfile.TemporaryDirectory(prefix="first-words-", dir=ROOT / ".build") as 
     click_adapter = click_adapter.replace("__DRAFT_BLOCKED__", "@discardableResult " + block(app_source, "private func draftBlocked("))
     tests = tests.replace('        print("quick tap:', '        await runBarClickAdapterChecks(check)\n        print("quick tap:')
     click_continue = block(insert_source, "static func canCompleteDraftAfterClick(")
-    source.write_text(bar_checks + "\n" + finish_checks + "\n" + pause_checks + "\n" + stubs.replace("__PRODUCTION_GATE__", gate) + session + "\n}\n" + recording + insert_stubs + replacement_adapter + "\n" + text_adapter + "\n" + finishing_adapter + "\n" + position_adapter + "\n" + takeback_adapter + "\n" + click_continue + "\n}\n" + click_adapter + "\n" + tests)
+    field_adapter = block(insert_source, "static func returnField()")
+    return_adapter = block(insert_source, "static func verifiedReturnTarget(")
+    typing_chunks = block(insert_source, "static func typingChunks(")
+    undo_adapter = block(insert_source, "static func undoLast(")
+    remember_adapter = block(insert_source, "static func remember(")
+    source.write_text(bar_checks + "\n" + finish_checks + "\n" + pause_checks + "\n" + stubs.replace("__PRODUCTION_GATE__", gate).replace("__PRODUCTION_WHISPER_INPUT__", whisper_input) + session + "\n}\n" + recording + insert_stubs + replacement_adapter + "\n" + text_adapter + "\n" + finishing_adapter + "\n" + position_adapter + "\n" + takeback_adapter + "\n" + field_adapter + "\n" + return_adapter + "\n" + typing_chunks + "\n" + remember_adapter + "\n" + undo_adapter + "\n" + click_continue + "\n}\n" + click_adapter + "\n" + tests)
     core = ROOT / "Sources/VoiceCore"
-    files = [core / name for name in ["BrowserMedia.swift", "BrowserPauseOperation.swift", "BrowserResumeOperation.swift", "MediaPauseOwnership.swift", "MediaHold.swift", "MediaEcho.swift", "MediaAudio.swift", "MediaOpening.swift", "MediaGate.swift", "Chunker.swift", "DraftChunker.swift",
-                                    "Silence.swift", "FocusGate.swift", "CheckedTail.swift", "BoxText.swift", "FinishInBox.swift", "TalkingWords.swift", "EnterSend.swift", "LongTalk.swift", "BoxMatch.swift", "DictationEnding.swift", "TalkKeyState.swift", "DictationDelivery.swift", "TalkTimingTrace.swift", "TalkCapture.swift", "StartTargetWait.swift", "FastFinish.swift", "EditWait.swift", "SerialEdits.swift", "EditBoundary.swift", "DraftSafety.swift", "OwnWindowClicks.swift", "DraftInput.swift", "Names.swift", "Fillers.swift", "InsertMemory.swift"]]
+    files = [core / name for name in ["BrowserMedia.swift", "BrowserActionReport.swift", "BrowserPauseOperation.swift", "BrowserResumeOperation.swift", "MediaPauseOwnership.swift", "MediaHold.swift", "MediaEcho.swift", "MediaAudio.swift", "MediaOpening.swift", "MediaGate.swift", "Chunker.swift", "DraftChunker.swift",
+                                    "Silence.swift", "FocusGate.swift", "CheckedTail.swift", "EndingTail.swift", "BoxText.swift", "FinishInBox.swift", "Fit.swift", "TalkingWords.swift", "EnterSend.swift", "LongTalk.swift", "BoxMatch.swift", "DictationEnding.swift", "TalkKeyState.swift", "DictationDelivery.swift", "TalkTimingTrace.swift", "TalkCapture.swift", "StartTargetWait.swift", "FastFinish.swift", "EditWait.swift", "SerialEdits.swift", "EditBoundary.swift", "DraftSafety.swift", "OwnWindowClicks.swift", "DraftInput.swift", "Names.swift", "Fillers.swift", "InsertMemory.swift"]]
     subprocess.run(["xcrun", "swiftc", "-O", "-parse-as-library", "-swift-version", "5", str(source),
                     *map(str, files), "-o", str(tmp / "check")], cwd=ROOT, check=True)
-    subprocess.run([str(tmp / "check")], cwd=ROOT, check=True, env=os.environ)
+    fixtures = ROOT / "tools/fixtures"
+    subprocess.run([str(tmp / "check"), str(fixtures)], cwd=ROOT, check=True, env=os.environ)

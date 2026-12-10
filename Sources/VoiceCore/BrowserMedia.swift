@@ -76,6 +76,7 @@ public enum BrowserMedia {
             + "if(\(play ? "true" : "false")&&held&&!rest.length&&!audible&&m.paused){var p=m.play();if(p&&p.catch)p.catch(function(){});n++}});return n})()"
     }
 
+    /// Reference for the Swift port and its parity checks. The app no longer runs this AppleScript.
     /// One bounded discovery process checks every reachable tab, including after a successful pause.
     /// Journal each attempt before sending, and each answer immediately, so a killed runner cannot lose
     /// earlier confirmed pauses. Lines contain numeric IDs/counts/errors, never URLs or page content.
@@ -214,6 +215,7 @@ public enum BrowserMedia {
     end pauseTab
     """
 
+    /// Reference only since the Swift port (ChromeRunner.page). The app no longer runs this AppleScript.
     /// One bounded phase per process. Site URLs order background candidates inside AppleScript only.
     /// Only opaque IDs, a generated document identity or a count leave the runner. No page text or titles.
     public static let actionRunner = """
@@ -435,5 +437,7 @@ public enum BrowserMedia {
     }
 
     /// True when the sound comes from Chrome: its helper processes live inside Google Chrome.app.
-    public static func isChrome(path: String) -> Bool { path.contains("/Google Chrome.app/") }
+    public static func isChrome(path: String) -> Bool {
+        path.contains("/Google Chrome.app/") || path.contains("/Google Chrome.app.bundle/")
+    }
 }

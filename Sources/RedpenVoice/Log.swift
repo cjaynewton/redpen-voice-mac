@@ -12,13 +12,21 @@ enum Log {
     static let cap = 1_000_000
     nonisolated(unsafe) static var written = 0
 
-    static func note(_ s: String) {
-        if written % 500 == 0, let size = try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int, size > cap {
-            try? FileManager.default.removeItem(at: url)
+    private static let lock = NSLock()
+
+    static func note(_ s: String) { append(s, to: url) }
+
+    static func append(_ s: String, to file: URL) {
+        lock.lock()
+        defer { lock.unlock() }
+        if written % 500 == 0, let size = try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int, size > cap {
+            try? FileManager.default.removeItem(at: file)
         }
         written += 1
         let line = "\(ISO8601DateFormatter().string(from: Date())) \(s)\n"
-        if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close() }
-        else { FileManager.default.createFile(atPath: url.path, contents: Data(line.utf8), attributes: [.posixPermissions: 0o600]) }
+        let fd = open(file.path, O_CREAT | O_APPEND | O_WRONLY | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        try? handle.write(contentsOf: Data(line.utf8))
     }
 }
