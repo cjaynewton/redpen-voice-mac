@@ -1532,13 +1532,10 @@ do {
     check("ending.waitRefusesUnknownInBrowser", DictationEnding.waitRefuses(kind: .unknown, inBrowser: true, ownWindow: false))
     check("ending.waitAllowsBrowserTextBox", !DictationEnding.waitRefuses(kind: .text, inBrowser: true, ownWindow: false))
     check("ending.waitAllowsElectronBox", !DictationEnding.waitRefuses(kind: .unknown, inBrowser: false, ownWindow: false))
-    check("ending.textBoxTakesAtOnce", DictationEnding.waitTakes(kind: .text, seenInARow: 1))
-    check("ending.unknownBoxSeenOnceWaits", !DictationEnding.waitTakes(kind: .unknown, seenInARow: 1))
-    check("ending.unknownBoxSeenTwiceTakes", DictationEnding.waitTakes(kind: .unknown, seenInARow: 2))
     // A video page in Chrome (the web area) never takes waiting words, so a click on the video does nothing.
     check("ending.videoPageNeverTakes", DictationEnding.waitRefuses(kind: fk("AXWebArea", web: true), inBrowser: true, ownWindow: false))
-    check("ending.browserTextFieldTakes", !DictationEnding.waitRefuses(kind: fk("AXTextField", web: true), inBrowser: true, ownWindow: false)
-          && DictationEnding.waitTakes(kind: fk("AXTextField", web: true), seenInARow: 1))
+    check("ending.browserTextFieldTakes", DictationEnding.readyForWaitingWords(kind: fk("AXTextField", web: true),
+          inBrowser: true, ownWindow: false, requireFreshClick: true, clickedSince: true, settled: false))
 }
 
 // While you talk (D-972): typed into the box, or on the bar and in once at the end. No windows, keys or AX edits:
@@ -1654,7 +1651,7 @@ do {
     // No box: the bar asks while the words wait, plain and short, with no colon or em dash.
     let lines = [DictationEnding.waitQuestion, DictationEnding.copyButton, DictationEnding.throwAwayButton,
                  DictationEnding.copiedNote, DictationEnding.thrownAwayNote]
-    check("wait.question", DictationEnding.waitQuestion == "No box here. Click where your words go")
+    check("wait.question", DictationEnding.waitQuestion == "Click where your words go")
     check("wait.buttons", DictationEnding.copyButton == "Copy" && DictationEnding.throwAwayButton == "Throw away")
     check("wait.plain", lines.allSatisfy { !$0.contains("\u{2014}") && !$0.contains("\u{2013}") && !$0.contains(":") })
     check("wait.short", DictationEnding.waitQuestion.count <= 40 && DictationEnding.thrownAwayNote.count <= 40)
@@ -3410,6 +3407,7 @@ do {
 
 finishInBoxChecks { name, ok in check(name, ok) }
 landingReplayChecks { name, ok in check(name, ok) }
+clickPasteFocusLockChecks { name, ok in check(name, ok) }
 // R3 talking bar: detached/stacked displays, shape changes, and the mouse entry to the existing talk gesture.
 do {
     let main = CGRect(x: 0, y: 0, width: 1440, height: 900)

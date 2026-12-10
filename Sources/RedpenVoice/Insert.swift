@@ -11,7 +11,8 @@ enum Insert {
 
     /// `joining`: the dictation this text belongs to, when it is typed in pieces, so Take back removes all of it.
     @MainActor static func text(_ text: String, joining: Int? = nil, confirmed: Bool = false,
-                                onExpectedEdit: ((ExpectedEdit) -> Void)? = nil, while still: () async -> Bool = { true }) async -> Bool {
+                                onExpectedEdit: ((ExpectedEdit) -> Void)? = nil, onAXAccepted: (() -> Void)? = nil,
+                                while still: () async -> Bool = { true }) async -> Bool {
         typedSome = false; typedCount = 0; typedPadding = 0; unconfirmed = false; lastEdit = nil; draftAttempt = nil; observedInsertion = false
         guard !text.isEmpty else { return true }  // nothing to type; replacing the selection with "" would delete it
         guard EditBoundary.shared.begin() else { return false }
@@ -59,6 +60,7 @@ enum Insert {
         let app = focusedElement().map { axApp($0.1) }
         let typeDirectly = confirmed && app.map { axMemory.skips($0) } == true
         if !typeDirectly, let before = oldRange, AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, padded as CFString) == .success {
+            onAXAccepted?()
             if confirmed, let expected {
                 unconfirmed = true  // an accepted AX edit may already be in the box when Escape interrupts the read
                 endPosting()
@@ -306,9 +308,10 @@ enum Insert {
         // confirmed there, so the words are typed as keys, as a whole dictation always was before the confirmed ending.
         guard let before, range != nil else {
             Log.note("finish typing: the box can't be read, typing without a confirming read")
-            let ok = await text(words, joining: joining, while: guarded)
-            finishUncertain = unconfirmed || (!ok && typedSome)
-            if !ok { finishLeftNothing = !typedSome }
+            var acceptedAX = false
+            let ok = await text(words, joining: joining, onAXAccepted: { acceptedAX = true }, while: guarded)
+            finishUncertain = unconfirmed || (!ok && (typedSome || acceptedAX))
+            if !ok { finishLeftNothing = !finishUncertain }
             return ok
         }
         var sentEdit: ExpectedEdit?
@@ -560,14 +563,17 @@ enum Insert {
         var f: CFTypeRef?
         guard AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &f) == .success, let f,
               CFGetTypeID(f) == AXUIElementGetTypeID() else { return (.unknown, "none") }
-        let el = f as! AXUIElement
+        let browser = FocusGate.browsers.contains(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "")
+        return focus(of: f as! AXUIElement, inBrowser: browser)
+    }
+
+    static func focus(of el: AXUIElement, inBrowser: Bool) -> (kind: FocusKind, role: String) {
         var v: CFTypeRef?
         let role = AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &v) == .success ? (v as? String) : nil
         let editable = AXUIElementCopyAttributeValue(el, "AXEditableAncestor" as CFString, &v) == .success && v != nil
         var settable = DarwinBoolean(false)
         AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable)
-        let browser = FocusGate.browsers.contains(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "")
-        let kind = FocusGate.kind(role: role, editableAncestor: editable, valueSettable: settable.boolValue, inBrowser: browser)
+        let kind = FocusGate.kind(role: role, editableAncestor: editable, valueSettable: settable.boolValue, inBrowser: inBrowser)
         return (kind, role ?? "?")
     }
 
@@ -780,7 +786,7 @@ enum Insert {
         wakeElectron(pid: pid)
     }
 
-    private static func wakeElectron(pid: pid_t) {
+    static func wakeElectron(pid: pid_t) {
         guard pid > 0 else { return }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)

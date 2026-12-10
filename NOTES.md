@@ -515,3 +515,8 @@
 - Ordinary Whisper clips up to one second get trailing zeros to reach 20,000 samples. The filler recheck keeps the original PCM and uses a zero end clip. The ending log reports the actual padding.
 - An ordinary short clip is skipped only when all but at most one sample are below 0.0001. More than one above-floor sample or a nonfinite sample still reaches Whisper. Quiet bare “Thank” is handled by the existing silence cleaner.
 - The recheck uses the original gain. The quiet-word retries remain an option for the owner to evaluate separately.
+
+## 2026-12-10 [codex] D-2754 click-to-paste and live focus lock
+
+- A proven finishing refusal waits for a new click, including when a text box is still focused. An accepted but unreadable Accessibility edit is uncertain. The waiting prompt expires after eight seconds, and the words can remain armed for ten minutes.
+- Live edits require the original app, window, element and conversation. Once a mismatch is observed, the dictation's live edits stay stopped. The ending still uses the existing exact recovery rules and observed-send checks.

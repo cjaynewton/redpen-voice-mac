@@ -141,8 +141,8 @@ func landingReplayChecks(_ check: (String, Bool) -> Void) {
               && WordsLand.decide(focus: page, sendSeen: false, typed: drafts, sameBox: false, boxText: nil, checked: checked) == .waitForClick
               && DictationEnding.waitRefuses(kind: page, inBrowser: true, ownWindow: false))
         // The click into a text box releases them at once.
-        check("replay.072610.clickTakes", box == .text && !DictationEnding.waitRefuses(kind: box, inBrowser: true, ownWindow: false)
-              && DictationEnding.waitTakes(kind: box, seenInARow: 1))
+        check("replay.072610.clickTakes", box == .text && DictationEnding.readyForWaitingWords(kind: box, inBrowser: true,
+              ownWindow: false, requireFreshClick: true, clickedSince: true, settled: false))
         // Back in the first box, drafts still there (the take back wasn't confirmed): swapped in place, never twice.
         let back = WordsLand.decide(focus: box, sendSeen: false, typed: drafts, sameBox: true, boxText: first, checked: checked)
         check("replay.072610.backInFirstBoxSwaps", landedOnce(back, box: first) && carriedOut(back, box: first) == prior + " " + checked)
@@ -199,9 +199,10 @@ func landingReplayChecks(_ check: (String, Bool) -> Void) {
               && !FinishInBox.mayRetryAfterStop(before: "", first: "", settled: "", partArrived: false, retried: true))
         check("replay.072851.thenWaitsForAClick", WordsLand.notLanded(cancelled: false, newer: false, sendSeen: seen, leftNothing: true, focus: page) == .waitForClick)
         // While they wait the page doesn't get a second try; the composer takes them at the click.
-        check("replay.072851.pageNotTriedAgain", DictationEnding.waitRefuses(kind: page, inBrowser: false, ownWindow: false, textBoxOnly: true)
-              && !DictationEnding.waitRefuses(kind: .text, inBrowser: false, ownWindow: false, textBoxOnly: true)
-              && DictationEnding.waitTakes(kind: .text, seenInARow: 1))
+        check("replay.072851.pageNotTriedAgain", !DictationEnding.readyForWaitingWords(kind: page, inBrowser: false,
+              ownWindow: false, requireFreshClick: true, clickedSince: false, settled: true)
+              && DictationEnding.readyForWaitingWords(kind: .text, inBrowser: false, ownWindow: false,
+                  requireFreshClick: true, clickedSince: true, settled: false))
         // The click lands them. The empty composer takes the whole dictation, and the early words stay in the first one.
         let inEmpty = WordsLand.decide(focus: .text, sendSeen: seen, typed: drafts, late: late, sameBox: false, boxText: "", checked: checked)
         check("replay.072851.landsInEmptyComposer", inEmpty == .land(.whole) && landedOnce(inEmpty, box: ""))
@@ -260,9 +261,10 @@ func landingReplayChecks(_ check: (String, Bool) -> Void) {
     }
     check("rule.notLanded.escape", out(cancelled: true, newer: true, sent: true) == .discarded)
     check("rule.notLanded.newerPress", out(newer: true, sent: true) == .newerPress)
-    check("rule.notLanded.sendSeen", out(sent: true, focus: .notText) == .sendSeen)
+    check("rule.notLanded.sendSeen", out(sent: true, focus: .notText) == .sendSeen && out(sent: true) == .sendSeen)
     check("rule.notLanded.noBoxWaits", out(focus: .notText) == .waitForClick && out(focus: .unknown) == .waitForClick)
     check("rule.notLanded.partArrivedChecksTheBox", out(nothing: false, focus: .notText) == .checkTheBox && out(nothing: false) == .checkTheBox)
-    check("rule.notLanded.textBoxTriedChecksTheBox", out() == .checkTheBox)
+    // 05:02:56Z, Dec 10: a selected T3 composer refused the insertion before any text was posted.
+    check("replay.050256.refusedTextBoxWaitsForClick", out() == .waitForClick)
     check("rule.checkNoteFitsTheBar", WordsLand.checkNote.count <= 48 && !WordsLand.checkNote.contains("⌃⌥V"))
 }

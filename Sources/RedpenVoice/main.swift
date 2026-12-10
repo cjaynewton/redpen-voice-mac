@@ -118,6 +118,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var riskSwap: (swapped: String, gen: Int, element: AXUIElement, typed: String)?
     private var typingWatch: Any?
     private var clickWatch: Any?
+    private var activationWatch: NSObjectProtocol?
     /// The last time you typed a key or clicked, to know that the end of the box is still Voice's own typing.
     private var userActedAt = Date.distantPast
     private var names = Names(text: "")
@@ -700,6 +701,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         keys.onEscape = { [weak self] at, repeated in
             guard let self else { return false }
+            if self.waitingText != nil { return self.escapePressed(at: at, repeated: repeated) }
             if self.hud.dismissExtras() { self.escapePresses = EscapeTwice(); return true }
             return self.escapePressed(at: at, repeated: repeated)
         }
@@ -778,6 +780,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func installWatches() {
         if let t = typingWatch { NSEvent.removeMonitor(t) }
         if let c = clickWatch { NSEvent.removeMonitor(c) }
+        if let a = activationWatch { NSWorkspace.shared.notificationCenter.removeObserver(a) }
         if let monitor = pasteNoticeWatch { NSEvent.removeMonitor(monitor) }
         pasteNoticeWatch = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
             if event.type != .keyDown {
@@ -806,16 +809,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         // A click pauses drafts. Recovery reads the original element after the mouse settles.
-        clickWatch = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+        clickWatch = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
             MainActor.assumeIsolated {
-                guard OwnWindowClicks.shared.recordExternal(event.type == .leftMouseDown ? .left : .right, at: event.timestamp),
+                let button: OwnWindowClicks.Button = event.type == .leftMouseDown ? .left : event.type == .rightMouseDown ? .right : .other
+                guard OwnWindowClicks.shared.recordExternal(button, at: event.timestamp),
                       let self else { return }
                 self.dismissPasteNotice()
                 self.userActedAt = Date()
-                guard let d = self.drafting, !d.draftsStopped || d.clickPaused else { return }
-                d.clickPaused = true; d.checksStopped = true; d.stopWhy = .clicked
-                self.stopDrafts(d)
-                self.scheduleClickRecovery(d)
+                if self.waitingText != nil { self.scheduleWaitingClickCheck(at: event.timestamp) }
+                self.liveClick(at: event.timestamp)
+            }
+        }
+        activationWatch = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            MainActor.assumeIsolated {
+                guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+                self?.liveAppActivated(pid: app.processIdentifier)
+            }
+        }
+    }
+
+    private func liveAppActivated(pid: pid_t) {
+        if let d = drafting, session === d.owner, let start = d.startBox, pid != start.pid { lockDraftFocus(d) }
+        if let d = finishingDrafting, session == nil, let start = d.startBox, pid != start.pid { lockDraftFocus(d) }
+        if session != nil, !onBar, drafting == nil, let start = startBox, pid != start.pid { lockPieceFocus(liveTyping) }
+    }
+
+    private func liveClick(at time: Double) {
+        guard let s = session, !onBar else { return }
+        if let d = drafting {
+            guard !d.leftStartBox, !d.draftsStopped || d.clickPaused else { return }
+            d.clickPaused = true; d.checksStopped = true; d.stopWhy = .clicked
+            stopDrafts(d)
+            scheduleClickRecovery(d)
+        } else if let start = startBox, !liveTyping.stopped {
+            let live = liveTyping
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(FinishInBox.mouseSettle))
+                guard let self, self.session === s, self.liveTyping === live,
+                      OwnWindowClicks.shared.snapshot().userClickAt == time else { return }
+                _ = self.livePieceAtStart(live, start)
             }
         }
     }
@@ -1240,7 +1274,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The engine is listening before the pre-roll arrives, so nothing waits in a queue.
         s.start(module: module, vocabulary: names.vocabulary)
         // Whisper writes each stretch at a pause while you talk, so only the last few seconds are left at the end.
-        liveTyping = LiveTyping()
+        liveTyping = LiveTyping(hasStartBox: startBox != nil)
         // Words on the bar, nothing typed until the end (D-972), decided once per dictation.
         onBar = config.whileTalking == .bar || (config.mode == "rewrite" && s.drafter != nil); barWords = BarWords(); barText = ""
         // A dictation still finishing keeps its drafts as typed: the new one's words come after them.
@@ -1748,6 +1782,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// nothing is recording, so the key is ordinary.
     private func escapePressed(at time: Double, repeated: Bool) -> Bool {
         dismissPasteNotice()
+        if waitingText != nil {
+            if !repeated, hud.escapeOverWaitingPrompt() { return true }
+            if waitingEscapePresses.press(at: time, repeated: repeated) { cancelWaiting() }
+            return true
+        }
         guard session != nil || pendingStart != nil, var presses = escapePresses else { return false }
         let twice = presses.press(at: time, repeated: repeated)
         escapePresses = presses
@@ -1801,6 +1840,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var shown = "", leftover = "", text = ""
         var stopped = false
         var stop: TalkingWords.Stop?
+        var focusLock: LiveFocusLock
+        init(hasStartBox: Bool = false) { focusLock = LiveFocusLock(hasStartBox: hasStartBox) }
     }
     private var liveTyping = LiveTyping()
     /// Learns names you fix by hand after a dictation.
@@ -1831,24 +1872,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var talkKeyName: String { keys.ownerName ?? keys.keys.first?.name ?? "the key" }
 
+    private func lockPieceFocus(_ live: LiveTyping) {
+        guard live.stop != .leftBox else { return }
+        live.focusLock.leave()
+        live.stopped = true; live.stop = .leftBox
+        if session != nil { hud.stoppedTyping(TalkingWords.stoppedLine(live.stop, words: TalkingWords.words(live.shown))) }
+        Log.note("live: you moved away from the box, live typing stopped")
+    }
+
+    private func livePieceAtStart(_ live: LiveTyping, _ start: StartBox) -> Bool {
+        guard !live.stopped else { return false }
+        if live.focusLock.allowsTyping(sameFocus: isFocusedOnStartBox(start)) { return true }
+        lockPieceFocus(live)
+        return false
+    }
+
     /// A stretch Whisper finished while you are still talking. Typed into the box now, holding the key or
     /// hands-free (in order, only into a text box, never in rewrite mode, which needs the whole dictation), or shown
     /// on the bar when the words go in at the end (D-972).
     private func piece(_ text: String, from s: Transcriber.Session) async {
         guard session === s else { return }
         let live = liveTyping
-        let box = startBox
         live.pieces += 1
         live.shown += (live.shown.isEmpty ? "" : " ") + text
         guard !onBar else { showBarWords(clean(live.shown)); return }
+        guard let b = startBox else {
+            live.stopped = true; live.stop = .noBox
+            hud.stoppedTyping(TalkingWords.stoppedLine(live.stop, words: TalkingWords.words(live.shown)))
+            return
+        }
         guard !startTargetUncertain else { showBarWords(clean(live.shown)); return }
         // Typed as you talk, holding the key or hands-free, but only into a text box (D-763). Holding the key needs a
         // box Accessibility names as text; hands-free also takes a box it can't name (Electron apps), as at release.
         let focus = config.mode == "rewrite" ? (kind: FocusKind.notText, role: "") : Insert.focus()
         // Moved away from the box you started in: live typing stops; the whole dictation goes where you are at the end.
-        if let b = startBox, !live.stopped, !isAt(b) {
-            live.stopped = true; live.stop = .leftBox; Log.note("live: you moved away from the box, live typing stopped")
-        }
+        if livePieceAtStart(live, b), !isAt(b) { lockPieceFocus(live) }
         // A long talk (D-1023): nothing more is typed as you talk; the rest goes in with one paste at the end.
         if !live.stopped, LongTalk.isLong(seconds: Date().timeIntervalSince(startedAt)) {
             live.stopped = true; live.stop = .longTalk
@@ -1859,13 +1917,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let out = config.mode == "noUms" ? Fillers.strip(names.apply(text)) : names.apply(text)
             // Only "um"s: nothing to type, the piece is done.
             if out.trimmingCharacters(in: .whitespaces).isEmpty { live.typed += 1; return }
-            let typed = await Insert.text(out, joining: delivery, while: { !s.isCancelled && self.liveTyping === live && box?.sent != true })
-            if let b = box, let e = Insert.lastEdit, CFEqual(e.element, b.element) { live.text += e.replacement }
-            rememberOwnTyping(in: box)
+            let typed = await Insert.text(out, joining: delivery, while: {
+                !s.isCancelled && self.liveTyping === live && !b.sent && self.livePieceAtStart(live, b)
+            })
+            if self.liveTyping === live { _ = livePieceAtStart(live, b) }
+            if let e = Insert.lastEdit, CFEqual(e.element, b.element) { live.text += e.replacement }
+            rememberOwnTyping(in: b)
             if typed {
                 live.typed += 1; Log.note("live: piece \(live.pieces) typed, \(keys.handsFree ? "hands-free" : "holding the key")")
                 // The count moves as words go in, so a long dictation shows it is still going (D-972).
-                if session === s { hud.caption(TalkingWords.typingLine(words: TalkingWords.words(live.shown), handsFree: keys.handsFree, key: talkKeyName)) }
+                if session === s, !live.stopped { hud.caption(TalkingWords.typingLine(words: TalkingWords.words(live.shown), handsFree: keys.handsFree, key: talkKeyName)) }
                 return
             } else if Insert.typedSome {
                 // Part of it went in before the box changed: keep exactly what didn't, for the end, never retype the rest.
@@ -1934,6 +1995,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var hardwareSample: DraftSafety.HardwareSample?
         var quietUptime: Double
         var quietAt: Date
+        var focusLock: LiveFocusLock
+        var leftStartBox: Bool { focusLock == .leftBox }
         var clickPaused = false
         var clickRecovery = 0
         var pendingDrafts: [(index: Int, text: String)] = []
@@ -1958,6 +2021,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         @MainActor init(owner: Transcriber.Session, generation: Int, startBox: StartBox?, keys: HoldKey, since: Date = Date(),
                         uptime: Double? = nil, input: DraftInput? = nil) {
             self.owner = owner; self.generation = generation; self.startBox = startBox
+            focusLock = LiveFocusLock(hasStartBox: startBox != nil)
             startedAt = since
             startedUptime = uptime ?? (ProcessInfo.processInfo.systemUptime - Date().timeIntervalSince(since))
             quietUptime = startedUptime; quietAt = since
@@ -1982,11 +2046,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hud.stoppedTyping(TalkingWords.stoppedLine(d.stopWhy, words: d.heard))
     }
 
+    private func lockDraftFocus(_ d: Drafting) {
+        d.focusLock.leave()
+        if d.stopWhy != .leftBox { Log.note("draft: you moved away from the box, live typing stopped") }
+        d.clickPaused = false; d.checksStopped = true; d.stopWhy = .leftBox
+        d.pendingDrafts.removeAll()
+        stopDrafts(d)
+    }
+
+    private func draftAtStart(_ d: Drafting) -> Bool {
+        guard !d.leftStartBox, let start = d.startBox else { return false }
+        if d.focusLock.allowsTyping(sameFocus: isFocusedOnStartBox(start)) { return true }
+        lockDraftFocus(d)
+        return false
+    }
+
     @discardableResult
     private func draftBlocked(_ d: Drafting, _ reason: DraftSafety.Failure, during path: String) -> Bool {
-        if reason == .hardwareClick {
+        if !d.leftStartBox, reason == .hardwareClick {
             d.clickPaused = true; d.checksStopped = true; d.stopWhy = .clicked
-        } else if reason == .hardwareKey {
+        } else if !d.leftStartBox, reason == .hardwareKey {
             d.clickPaused = false; d.stopWhy = .typed
         }
         // The first reason is the one the bar gives.
@@ -2045,16 +2124,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Still Voice's own typing at the end of the same box: no key or click from you since this dictation began
     /// (read from the keyboard and mouse hardware, so it holds even while Voice is busy typing), same app, same box.
+    private func liveDraftQuiet(_ d: Drafting, during path: String, completingDraft: Bool = false) async -> Bool {
+        guard draftAtStart(d) else { return false }
+        let quiet = await draftQuiet(d, during: path, completingDraft: completingDraft)
+        return draftAtStart(d) && quiet
+    }
+
     private func draftSafe(_ d: Drafting, during path: String) async -> Bool {
-        guard await draftQuiet(d, during: path) else { return false }
-        guard let b = d.box else { return draftBlocked(d, .elementChanged, during: path) }
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == b.pid else {
-            return draftBlocked(d, .appChanged, during: path)
-        }
-        guard let (now, _) = Insert.focusedElement(), CFEqual(now, b.element) else {
-            return draftBlocked(d, .elementChanged, during: path)
-        }
-        if let start = d.startBox, !isAt(start) { return draftBlocked(d, .boxCheck, during: path) }
+        guard let start = d.startBox, await liveDraftQuiet(d, during: path) else { return false }
+        guard isAt(start) else { return draftBlocked(d, .boxCheck, during: path) }
         return true
     }
 
@@ -2127,8 +2205,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @discardableResult
     private func resumeAfterClick(_ d: Drafting) -> Bool {
-        guard d.clickPaused, !d.owner.isCancelled, delivery == d.generation, session === d.owner,
-              let start = d.startBox else { return false }
+        guard d.clickPaused, !d.leftStartBox, !d.owner.isCancelled, delivery == d.generation, session === d.owner,
+              mouseAge() >= FinishInBox.mouseSettle, let start = d.startBox, draftAtStart(d) else { return false }
         reconcileLateDraft(d, afterClick: true)
         let proofUptime = ProcessInfo.processInfo.systemUptime, proofDate = Date()
         let keyPressed = d.input.snapshot().typingAt != nil
@@ -2162,7 +2240,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // swap. The bar counts the words instead.
         if !d.longStopped, LongTalk.isLong(seconds: Date().timeIntervalSince(d.startedAt)) {
             d.longStopped = true
-            d.stopWhy = .longTalk
+            if !d.leftStartBox { d.stopWhy = .longTalk }
             Log.note("long talk: \(Log.int(LongTalk.after))s in, drafts stop typing, the rest goes in when you stop")
             stopDrafts(d)
         }
@@ -2183,30 +2261,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func typeDraft(_ i: Int, _ out: String, into d: Drafting, from s: Transcriber.Session) async {
+        guard let start = d.startBox, !d.leftStartBox else { return }
         if out.trimmingCharacters(in: .whitespaces).isEmpty { d.runs.append(.init(drafts: i..<i + 1, text: "", checked: false)); return }
-        if d.box == nil {
-            // The first words fix where this dictation goes: a text box with a plain cursor (no selected words, which
-            // typing would replace), or nowhere until you let go.
-            guard Insert.focus().kind == .text, let (el, pid) = Insert.focusedElement(), Insert.selectionLength(el) == 0 else {
-                if d.stopWhy == nil { d.stopWhy = .noBox }
-                draftBlocked(d, .boxCheck, during: "first draft")
-                stopDrafts(d); return
-            }
-            d.box = (pid, el)
-        }
         guard await draftSafe(d, during: "draft") else {
             if d.clickPaused { d.pendingDrafts.append((i, out)); scheduleClickRecovery(d) }
             stopDrafts(d); return
         }
-        let typed = await Insert.text(out, joining: delivery, confirmed: true, while: { await self.draftQuiet(d, during: "typing draft", completingDraft: true) })
-        rememberOwnTyping(in: d.startBox)
+        if d.box == nil, Insert.selectionLength(start.element) != 0 {
+            d.stopWhy = .noBox
+            draftBlocked(d, .boxCheck, during: "first draft")
+            stopDrafts(d); return
+        }
+        d.box = (start.pid, start.element)
+        let typed = await Insert.text(out, joining: delivery, confirmed: true,
+                                      while: { await self.liveDraftQuiet(d, during: "typing draft", completingDraft: true) })
+        _ = draftAtStart(d)
+        rememberOwnTyping(in: start)
         if typed {
             d.runs.append(.init(drafts: i..<i + 1, text: String(repeating: " ", count: Insert.typedPadding) + out, checked: false))
             if d.firstLag == nil { d.firstLag = Date().timeIntervalSince(s.timeOf(s.speechOnset)) }
-            if session === d.owner { hud.caption(TalkingWords.typingLine(words: d.heard, handsFree: keys.handsFree, key: talkKeyName)) }
+            if session === d.owner, !d.draftsStopped { hud.caption(TalkingWords.typingLine(words: d.heard, handsFree: keys.handsFree, key: talkKeyName)) }
         } else {
             d.deliveryUncertain = Insert.typedSome || Insert.unconfirmed
-            if d.deliveryUncertain, let attempt = Insert.draftAttempt, let start = d.startBox,
+            if d.deliveryUncertain, let attempt = Insert.draftAttempt,
                CFEqual(attempt.element, start.element) {
                 d.lateDraft = (i..<i + 1, attempt.draft)
             }
@@ -2256,7 +2333,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             d.runs.replaceSubrange(idx, with: [.init(drafts: range, text: "", checked: true)])
             return true
         }
-        guard await draftSafe(d, during: path) else {
+        guard let element = d.box?.element, await draftSafe(d, during: path) else {
             d.checksStopped = true; stopDrafts(d); return false
         }
         guard !d.deliveryUncertain else {
@@ -2266,8 +2343,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let n = Corrections.wordsChanged(typed, fixed)
         if fixed != typed { d.changed += 1; d.words += n }
         let later = d.runs[(idx.upperBound + 1)...].map(\.text).joined()
-        let quiet: () async -> Bool = { await self.draftQuiet(d, during: path) }
-        guard let element = d.box?.element, let expected = d.startBox?.print.text,
+        let quiet: () async -> Bool = { await self.liveDraftQuiet(d, during: path) }
+        guard let expected = d.startBox?.print.text,
               await Insert.replaceDraft(typed + later, with: fixed + later, expectedBox: expected, in: element, while: quiet) else {
             d.checksStopped = true; d.deliveryUncertain = true
             draftBlocked(d, .editUnconfirmed, during: path)
@@ -2338,7 +2415,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// At the ending a moved caret can first be aligned to a fully proved late insertion. The ordinary
     /// reconciliation then still requires focus and the cursor readback; key-interrupted attempts stay strict.
     private func reconcileAtEnding(_ d: Drafting) async {
-        reconcileLateDraft(d, afterClick: d.clickPaused)
+        reconcileLateDraft(d, afterClick: d.clickPaused || d.leftStartBox)
         guard let late = d.lateDraft, let start = d.startBox, let element = focusedStart(start),
               d.clickPaused, d.input.snapshot().typingAt == nil, mouseAge() >= FinishInBox.mouseSettle,
               let actual = Insert.value(element),
@@ -2672,7 +2749,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// `whole`: the caller types those words at the cursor. `noBox`: the cursor is not in a text box, so the words
     /// wait for a click. `sent`: a send was seen in the box the early words went into. `superseded`: a newer press or
     /// Escape. `unconfirmed`: Voice's own swap stopped partway and couldn't be finished, so the bar says check the box.
-    enum EarlyWordsLanding { case landed, rest(String), whole, noBox, sent, superseded, unconfirmed }
+    enum EarlyWordsLanding: Equatable { case landed, rest(String), whole, noBox, sent, superseded, unconfirmed }
 
     /// A swap Voice started and couldn't confirm, with enough to tell from one read what it left in the box.
     /// `partial`: it was already the finishing of a swap that stopped partway.
@@ -2783,8 +2860,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return .unconfirmed
     }
 
-    /// A finishing attempt that didn't put the words in (D-1603). Nothing arrived and the cursor isn't in a real
-    /// text box: the words wait for a click into one. A send seen, a newer press and Escape keep them for Paste
+    /// A finishing attempt that didn't put the words in (D-1603). When nothing arrived the words wait for a fresh
+    /// click. A send seen, a newer press and Escape keep them for Paste
     /// last. Otherwise typing, and the one paste where two reads allowed it, were tried and the box didn't confirm:
     /// the bar says to check the box. `waiting`: the words that wait, the whole checked text unless given.
     private func settleNotLanded(checked: String, waiting: String? = nil, early: EarlyWords?, long: Bool, newer: Bool, cancelled: Bool) {
@@ -2795,8 +2872,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .newerPress: Log.note("insert: delivery superseded, kept for paste")
         case .sendSeen: keptAfterSend(early?.box, typed: early?.typed ?? "", checked: checked)
         case .waitForClick:
-            Log.note("insert: cursor not in a text box (\(focus.role)), waiting for a click")
-            holdForClick(waiting ?? checked, long: long, early: early, textBoxOnly: true)
+            Log.note("insert: finish left nothing in the box (\(focus.role)), waiting for a fresh click")
+            holdForClick(early?.isEmpty == false ? checked : (waiting ?? checked), long: long, early: early,
+                         requireFreshClick: true, preferPaste: true)
         case .checkTheBox:
             let whole = early?.isEmpty != false && (waiting == nil || waiting == checked)
             keepForPaste(WordsLand.recoveryNote(leftNothing: Insert.finishLeftNothing, whole: whole))
@@ -2864,12 +2942,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     private var startBox: StartBox?
 
-    private static func boxWindow(_ el: AXUIElement) -> AXUIElement? {
-        var w: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(el, kAXWindowAttribute as CFString, &w) == .success, let w,
-              CFGetTypeID(w) == AXUIElementGetTypeID() else { return nil }
-        return (w as! AXUIElement)
+    private static func axElement(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success, let value,
+              CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return (value as! AXUIElement)
     }
+
+    private static func boxWindow(_ el: AXUIElement) -> AXUIElement? { axElement(el, kAXWindowAttribute) }
 
     /// Once you type in the captured box, an empty value can mean you sent it, even if it started empty.
     private func userTypedInStartBox(sent: Bool = false) {
@@ -2898,13 +2978,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var frame: CGRect?
         if let pv = attr(kAXPositionAttribute), let sv = attr(kAXSizeAttribute), CFGetTypeID(pv) == AXValueGetTypeID(), CFGetTypeID(sv) == AXValueGetTypeID(),
            AXValueGetValue(pv as! AXValue, .cgPoint, &p), AXValueGetValue(sv as! AXValue, .cgSize, &sz) { frame = CGRect(origin: p, size: sz) }
-        let text = withText ? Insert.value(el) : nil
+        let conversation = boxConversation(el, window: boxWindow(el))
+        return BoxPrint(role: attr(kAXRoleAttribute) as? String, identifier: attr(kAXIdentifierAttribute) as? String,
+                        frame: frame, text: withText ? Insert.value(el) : nil, title: conversation.title, url: conversation.url)
+    }
+
+    private static func boxConversation(_ el: AXUIElement, window: AXUIElement?) -> (title: String?, url: String?) {
         // Where the box is: its window's title and the web page's address when there is one, so a chat app's one
         // reused box in another conversation isn't taken for the same box.
         var title = ""
-        if let w = attr(kAXWindowAttribute), CFGetTypeID(w) == AXUIElementGetTypeID() {
+        if let window {
             var t: CFTypeRef?
-            if AXUIElementCopyAttributeValue(w as! AXUIElement, kAXTitleAttribute as CFString, &t) == .success { title = t as? String ?? "" }
+            if AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &t) == .success { title = t as? String ?? "" }
         }
         var url = ""
         var node: AXUIElement? = el
@@ -2918,8 +3003,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard AXUIElementCopyAttributeValue(n, kAXParentAttribute as CFString, &p) == .success, let p, CFGetTypeID(p) == AXUIElementGetTypeID() else { break }
             node = (p as! AXUIElement)
         }
-        return BoxPrint(role: attr(kAXRoleAttribute) as? String, identifier: attr(kAXIdentifierAttribute) as? String,
-                        frame: frame, text: text, title: title.isEmpty ? nil : title, url: url.isEmpty ? nil : url)
+        return (title.isEmpty ? nil : title, url.isEmpty ? nil : url)
     }
 
     /// Check the actual window and conversation as well as the expected text. Log only which parts differ.
@@ -2954,6 +3038,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             && DictationEnding.sameConversation(start: b.print, now: Self.boxPrint(element, withText: false))
     }
 
+    /// Live typing requires literal focus identity. Ending recovery can still recognize a rebuilt composer.
+    private func isFocusedOnStartBox(_ start: StartBox) -> Bool {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == start.pid,
+              let (element, pid) = Insert.focusedElement(), let originalWindow = start.window else { return false }
+        return LiveFocusLock.matches(sameApp: pid == start.pid,
+            sameWindow: Self.axElement(AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute)
+                .map { CFEqual($0, originalWindow) } == true,
+            sameElement: CFEqual(element, start.element), sameConversation: {
+                let now = Self.boxConversation(element, window: originalWindow)
+                return DictationEnding.sameConversation(start: start.print, title: now.title, url: now.url)
+            }())
+    }
+
     private func isAt(_ b: StartBox) -> Bool {
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == b.pid, let (now, _) = Insert.focusedElement() else {
             let diagnostic = "failed element; app or focus changed"
@@ -2965,81 +3062,120 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func unchanged(_ b: StartBox) -> Bool { matches(b, b.element) }
 
-    /// Words that finished while your cursor wasn't in a text box. They go in when you click into one.
-    private var waitingText: String?
-    /// The waiting words are a long talk's: they go in with one paste (D-1023).
-    private var waitingLong = false
+    private struct WaitingWords {
+        let text: String
+        let long: Bool
+        let early: EarlyWords?
+        let requireFreshClick: Bool
+        let preferPaste: Bool
+        let exactPaste: Bool
+        let armedAt: Double
+        let expiresAt: Double
+    }
+    private var waitingWords: WaitingWords?
+    private var waitingText: String? { waitingWords?.text }
     private var waitTimer: Timer?
     private var waitingCheckPending = false
     private var waitingRevision = 0
-    private var waitSeen = 0
-    private var waitPid: pid_t = 0
-    /// Where the waiting dictation's early words may already be, so the click's box never gets them twice (D-1603).
-    private var waitingEarly: EarlyWords?
-    /// A try in a place Accessibility can't name already left nothing there. From then on a real text box takes the
-    /// words, or a place it can't name that you have clicked into since (some Electron boxes), never the same
-    /// place again by itself.
-    private var waitingTextBoxOnly = false
-    private var waitingArmedAt = 0.0
+    private var waitingEscapePresses = EscapeTwice()
+    private var waitingUnknown: (element: AXUIElement, pid: pid_t, click: Double, sampledAt: Double)?
+    private let waitingFocusInterval = 0.05
 
-    /// Words that finished away from a text box wait 10 minutes for the next click into one (D-965; it was a minute).
-    /// A new dictation ends the wait; Paste last keeps them either way. The bar asks the whole time (D-987).
-    private func holdForClick(_ text: String, long: Bool = false, early: EarlyWords? = nil, textBoxOnly: Bool = false) {
+    /// Words wait for a text box for up to ten minutes. The prompt is visible only briefly.
+    private func holdForClick(_ text: String, long: Bool = false, early: EarlyWords? = nil, requireFreshClick: Bool = false,
+                              preferPaste: Bool = false, exactPaste: Bool = false) {
         stopWaiting()
-        waitingText = text
-        waitingLong = long
-        waitingEarly = early.flatMap { $0.isEmpty ? nil : $0 }
-        waitingTextBoxOnly = textBoxOnly
-        waitingArmedAt = ProcessInfo.processInfo.systemUptime
-        let until = Date().addingTimeInterval(DictationEnding.waitSeconds)
+        let now = ProcessInfo.processInfo.systemUptime
+        waitingWords = WaitingWords(text: text, long: long, early: early.flatMap { $0.isEmpty ? nil : $0 },
+                                    requireFreshClick: requireFreshClick, preferPaste: preferPaste, exactPaste: exactPaste,
+                                    armedAt: now, expiresAt: now + DictationEnding.waitSeconds)
         askWhereWordsGo()
         let revision = waitingRevision
         waitTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, !self.waitingCheckPending else { return }
-                self.waitingCheckPending = true
-                self.edits.enqueue {
-                    defer { self.waitingCheckPending = false }
-                    guard self.waitingRevision == revision else { return }
-                    await self.checkWaiting(until: until)
-                }
+                self.queueWaitingCheck(revision: revision)
             }
         }
     }
 
-    private func checkWaiting(until: Date) async {
-        guard let text = waitingText, session == nil else { return }
-        if Date() > until {
+    private func scheduleWaitingClickCheck(at click: Double, after delay: Double = FinishInBox.mouseSettle) {
+        let revision = waitingRevision
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, OwnWindowClicks.shared.snapshot().userClickAt == click else { return }
+            self.queueWaitingCheck(revision: revision)
+        }
+    }
+
+    private func queueWaitingCheck(revision: Int) {
+        guard !waitingCheckPending, waitingRevision == revision else { return }
+        waitingCheckPending = true
+        edits.enqueue {
+            defer { self.waitingCheckPending = false }
+            guard self.waitingRevision == revision else { return }
+            await self.checkWaiting()
+        }
+    }
+
+    private func checkWaiting() async {
+        guard let waiting = waitingWords, session == nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if now >= waiting.expiresAt {
             stopWaiting()
-            keepForPaste("Kept it. Press ⌃⌥V to paste")
             Log.note("insert: nobody clicked a text box in 10 minutes, kept for paste")
             return
         }
-        // Voice's own windows (Settings, History), a page and a control never take waiting words. A box Accessibility
-        // can't name (Electron apps) must look the same twice, so the moment between two apps doesn't count.
-        // In a browser only a real text box counts: a failed read on a page must never release the words.
-        let own = Insert.ownWindowInFront
-        let focus = Insert.focus()
-        let front = NSWorkspace.shared.frontmostApplication
-        let browser = FocusGate.browsers.contains(front?.bundleIdentifier ?? "")
-        // Another message took the bar for a moment: the question comes back when it goes.
-        if !hud.isShowing { askWhereWordsGo() }
-        let clickedSince = mouseAge() < ProcessInfo.processInfo.systemUptime - waitingArmedAt
-        let textBoxOnly = waitingTextBoxOnly && !clickedSince
-        if DictationEnding.waitRefuses(kind: focus.kind, inBrowser: browser, ownWindow: own, textBoxOnly: textBoxOnly) { waitSeen = 0; return }
-        let pid = front?.processIdentifier ?? 0
-        waitSeen = pid == waitPid ? waitSeen + 1 : 1
-        waitPid = pid
-        guard DictationEnding.waitTakes(kind: focus.kind, seenInARow: waitSeen) else { return }
-        let long = waitingLong, early = waitingEarly
+        let text = waiting.text, long = waiting.long, early = waiting.early, preferPaste = waiting.preferPaste
+        if early?.box?.sent == true {
+            stopWaiting()
+            keptAfterSend(early?.box, typed: early?.typed ?? "", checked: text)
+            return
+        }
+        let lastClick = OwnWindowClicks.shared.snapshot().userClickAt
+        let click = lastClick.flatMap { $0 > waiting.armedAt ? $0 : nil }
+        // Mouse-down is seen before the receiving app changes focus. Neither timer can deliver during that gap.
+        if let click, now - click < FinishInBox.mouseSettle { return }
+        guard !waiting.requireFreshClick || click != nil else { return }
+        guard !Insert.ownWindowInFront, let front = NSWorkspace.shared.frontmostApplication else { waitingUnknown = nil; return }
+        Insert.wakeElectron(pid: front.processIdentifier)
+        guard let (element, pid) = Insert.focusedElement(), pid == front.processIdentifier else { waitingUnknown = nil; return }
+        let browser = FocusGate.browsers.contains(front.bundleIdentifier ?? "")
+        let focus = Insert.focus(of: element, inBrowser: browser)
+        // An unclassified Electron box must survive two reads of the same element after the same click.
+        var settled = false
+        if focus.kind == .unknown, !browser, let click {
+            if let prior = waitingUnknown, prior.pid == pid, CFEqual(prior.element, element), prior.click == click {
+                settled = now - prior.sampledAt >= waitingFocusInterval
+            } else {
+                waitingUnknown = (element, pid, click, now)
+                scheduleWaitingClickCheck(at: click, after: waitingFocusInterval)
+            }
+        } else { waitingUnknown = nil }
+        guard DictationEnding.readyForWaitingWords(kind: focus.kind, inBrowser: browser, ownWindow: false,
+            requireFreshClick: waiting.requireFreshClick, clickedSince: click != nil, settled: settled) else { return }
+        let sameField = Insert.returnField()
         stopWaiting()
-        let gen = delivery
-        let mine: () -> Bool = { self.session == nil && self.delivery == gen }
+        let gen = delivery, enter = enterRevision, revision = waitingRevision
+        let mine: () -> Bool = {
+            self.session == nil && self.delivery == gen && self.enterRevision == enter && self.waitingRevision == revision
+        }
+        let aimed: () -> Bool = {
+            mine() && OwnWindowClicks.shared.snapshot().userClickAt == lastClick
+                && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+                && Insert.focusedElement().map { $0.1 == pid && CFEqual($0.0, element) } == true && sameField()
+                && !DictationEnding.waitRefuses(kind: Insert.focus(of: element, inBrowser: browser).kind,
+                                                inBrowser: browser, ownWindow: Insert.ownWindowInFront)
+        }
+        let typing: () -> Bool = { aimed() && early?.box?.sent != true }
+        func waitAgain() {
+            holdForClick(text, long: long, early: early, requireFreshClick: true, preferPaste: true,
+                         exactPaste: waiting.exactPaste)
+        }
         // Early words of this dictation may be in the box you clicked into (the box you started in, usually). They
         // are swapped or completed there, never typed a second time. Any other box takes the whole dictation.
         var words = text, appended = false
         if let early {
-            switch await landOverEarlyWords(early, checked: text, long: long, still: mine) {
+            switch await landOverEarlyWords(early, checked: text, long: long, still: aimed) {
             case .landed:
                 guard mine() else { return }
                 hud.flash("Pasted", ok: true)
@@ -3049,53 +3185,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .rest(let rest): words = rest; appended = true
             case .whole: break
             case .noBox:
-                // Focus moved on before the words went in: they keep waiting, now for a real text box.
-                if mine() { holdForClick(text, long: long, early: early, textBoxOnly: true) }
+                if mine() { waitAgain() }
                 return
             case .sent:
                 if mine() { keptAfterSend(early.box, typed: early.typed, checked: text) }
                 return
-            case .superseded: return
+            case .superseded:
+                if mine() {
+                    if early.box?.sent == true { keptAfterSend(early.box, typed: early.typed, checked: text) }
+                    else if failedSwap == nil { waitAgain() }
+                    else { keepForPaste(WordsLand.checkNote) }
+                }
+                return
             case .unconfirmed:
                 if mine() { keepForPaste(WordsLand.checkNote) }
                 Log.note("insert: pasted after a click into \(focus.role), false")
                 return
             }
         }
-        if long {
-            let r = await Insert.paste(words, shape: appended ? .append : .whole, while: mine)
-            guard session == nil else { return }
-            if r.landed { hud.flash("Pasted", ok: true) }
-            else if !r.posted, mine(), Insert.focus().kind != .text {
-                // The paste never went out and this isn't a real text box: the words keep waiting for a click into one.
-                Log.note("insert: couldn't paste after the click into \(focus.role), still waiting for a click into a text box")
-                holdForClick(text, long: long, early: early, textBoxOnly: true)
+        if long || preferPaste || !Self.canRetypeEnding(words) {
+            if !waiting.exactPaste, let length = Insert.selectionLength(element), length > 0 {
+                // Pasting must not replace a user selection. Give them another click to set the caret.
+                if mine() { waitAgain() }
                 return
             }
-            // The one paste was tried and not confirmed.
-            else {
-                keepForPaste(WordsLand.recoveryNote(leftNothing: !r.posted, whole: !appended && lastSaid?.text == text,
-                                                    copiedRemainder: r.copied))
-            }
-            Log.note("insert: long talk pasted after a click into \(focus.role), \(r.landed)")
+            let shape: Insert.PasteShape = waiting.exactPaste ? .exact : (appended ? .append : .whole)
+            let r = await Insert.paste(words, shape: shape, while: {
+                typing() && (waiting.exactPaste || (Insert.selectionLength(element) ?? 0) == 0)
+            })
+            guard mine() else { return }
+            if r.landed { hud.flash("Pasted", ok: true) }
+            else if early?.box?.sent == true { keptAfterSend(early?.box, typed: early?.typed ?? "", checked: text) }
+            else if !r.posted { waitAgain() }
+            else { keepForPaste(WordsLand.checkNote) }
+            Log.note("insert: pasted after a click into \(focus.role), \(r.landed)")
             return
         }
-        let ok = await Insert.finishingText(words, joining: appended ? gen : nil, while: mine)
-        guard session == nil, delivery == gen else { return }
+        let ok = await Insert.finishingText(words, joining: appended ? gen : nil, while: typing)
+        guard mine() else { return }
         if ok, Insert.unconfirmed { keepForPaste(WordsLand.checkNote) }
         else if ok { hud.flash("Pasted", ok: true) }
         else {
             switch WordsLand.notLanded(cancelled: false, newer: false, sendSeen: early?.box?.sent == true,
                                        leftNothing: Insert.finishLeftNothing, focus: Insert.focus().kind) {
             case .waitForClick:
-                // Nothing arrived and this isn't a real text box: the words keep waiting for a click into one.
-                Log.note("insert: couldn't type after the click into \(focus.role), still waiting for a click into a text box")
-                holdForClick(text, long: long, early: early, textBoxOnly: true)
+                Log.note("insert: couldn't type after the click into \(focus.role), waiting for another click")
+                waitAgain()
                 return
             case .sendSeen: keptAfterSend(early?.box, typed: early?.typed ?? "", checked: text)
             // Typing, and the one paste where two reads allowed it, were tried and the box didn't confirm.
             default:
-                keepForPaste(WordsLand.recoveryNote(leftNothing: Insert.finishLeftNothing, whole: !appended && lastSaid?.text == text))
+                keepForPaste(WordsLand.checkNote)
             }
         }
         Log.note("insert: pasted after a click into \(focus.role), \(ok)")
@@ -3104,15 +3244,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func stopWaiting() {
         waitingRevision += 1
         waitTimer?.invalidate(); waitTimer = nil
-        waitingText = nil; waitingLong = false; waitSeen = 0
-        waitingEarly = nil; waitingTextBoxOnly = false
+        waitingWords = nil; waitingUnknown = nil; waitingEscapePresses = EscapeTwice()
         hud.stopAsking()
     }
 
-    /// The bar while words wait (D-987): it stays up and asks, with Copy and Throw away. The panel never takes focus,
-    /// so the buttons work without moving you out of the app you are in. A click into a text box still takes the words.
+    private func cancelWaiting() {
+        guard waitingText != nil else { return }
+        stopWaiting()
+        Log.note("insert: Escape cancelled the wait, words kept for paste")
+    }
+
+    /// Copy and Throw away are available until the prompt times out or is dismissed.
     private func askWhereWordsGo() {
-        hud.ask(DictationEnding.waitQuestion, yes: DictationEnding.copyButton, no: DictationEnding.throwAwayButton) { [weak self] copy in
+        hud.ask(DictationEnding.waitQuestion, yes: DictationEnding.copyButton, no: DictationEnding.throwAwayButton,
+                for: DictationEnding.waitPromptSeconds) { [weak self] copy in
             self?.answerWaiting(copy: copy)
         }
     }
@@ -3400,8 +3545,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     var whole = false
                     var takeBack: (() async -> Bool)?
                     var earlyWordsStayed = false
-                    // The box you started in, when this dictation typed words into it and the whole dictation now goes elsewhere.
-                    var typedBox: StartBox?
+                    // The box which may already have words from this dictation, including an uncertain draft.
+                    var typedBox: StartBox? = typedText.isEmpty ? nil : box
                     // Fast draft, Whisper checks: the drafts are already in the box; Whisper's ending replaces them there, or
                     // the whole checked dictation goes where you are.
                     if let d = myDrafting, draftHandled, !holdFormattedEnding, !newer {
@@ -3487,6 +3632,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         // Where this dictation's early words may be, for now and for a click later.
                         let early: EarlyWords? = whole ? EarlyWords(typed: earlyWords, late: myDrafting?.lateDraft?.insertion.text ?? "",
                             box: typedBox, element: typedBox == nil ? myDrafting?.box?.element : nil, pid: myDrafting?.box?.pid ?? 0) : nil
+                        let waitingEarly = early ?? typedBox.map { EarlyWords(typed: earlyWords, box: $0) }
+                        let waitingWords = waitingEarly?.isEmpty == false ? text : (whole ? text : rest)
                         // Only a newer press or Escape ends this ending.
                         let mine: () -> Bool = { self.delivery == gen && self.enterRevision == endingEnterRevision && !s.isCancelled }
                         if let early, !early.isEmpty, !rest.isEmpty, !newer,
@@ -3518,10 +3665,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             if let takeBack { _ = await takeBack() }
                             if handsFree { self.hud.flash("Hands-free done", ok: true) } else { self.hud.hide() }
                             Log.note("insert: early words were in the box you finished in, checked text swapped in there")
-                        } else if case .sent = back {
+                        } else if typedBox?.sent == true || back == .sent {
                             // Enter or a send was seen going into the box the early words were in (D-998).
                             self.keptAfterSend(typedBox, typed: earlyWords, checked: text)
-                        } else if case .superseded = back {
+                        } else if s.isCancelled || back == .superseded {
                             Log.note("insert: thrown away while the words were going in, kept for paste")
                         } else if case .unconfirmed = back {
                             // Voice's own swap stopped partway and couldn't be finished or told from a read.
@@ -3532,7 +3679,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             // Not in a text box: the words wait for a click into one. Early words left in the first
                             // box wait with them, so a click back into that box completes them there, never twice.
                             Log.note("insert: cursor not in a text box (\(focus.role)), waiting for a click")
-                            self.holdForClick(whole ? text : rest, long: long, early: early)
+                            self.holdForClick(waitingWords, long: long, early: waitingEarly, requireFreshClick: focus.kind == .text)
                             if let takeBack { _ = await takeBack() }
                         } else {
                             let appended = (typedLive > 0 && !whole) || joinRest
@@ -3566,19 +3713,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             } else if long {
                                 if newer { Log.note("insert: delivery superseded, kept for paste") }
                                 else if typedBox?.sent == true { self.keptAfterSend(typedBox, typed: earlyWords, checked: text) }
-                                else if !longPaste.posted, Insert.focus().kind != .text {
-                                    // The paste never went out and this is no real text box: the words wait for a click.
-                                    Log.note("insert: cursor not in a text box (\(focus.role)), waiting for a click")
-                                    self.holdForClick(whole ? text : rest, long: true, early: early, textBoxOnly: true)
+                                else if s.isCancelled { Log.note("insert: thrown away while the words were going in, kept for paste") }
+                                else if !longPaste.posted {
+                                    Log.note("insert: paste not posted (\(focus.role)), waiting for a fresh click")
+                                    self.holdForClick(waitingWords, long: true, early: waitingEarly, requireFreshClick: true)
                                 }
                                 else {
                                     self.keepForPaste(WordsLand.recoveryNote(leftNothing: !longPaste.posted,
                                                                             whole: !appended, copiedRemainder: longPaste.copied))
                                 }
                             } else {
-                                // Not in: the words wait for a click when nothing arrived and this is no real text
-                                // box. Otherwise a send seen, a newer press, or typing and the one paste not confirmed.
-                                self.settleNotLanded(checked: text, waiting: whole ? text : rest, early: early, long: false,
+                                self.settleNotLanded(checked: text, waiting: waitingWords, early: waitingEarly, long: false,
                                                      newer: newer, cancelled: s.isCancelled)
                             }
                             Log.note("insert: focus \(focus.role), \(focus.kind.rawValue)")
@@ -3653,6 +3798,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hud.onFinish = { [weak self] in self?.keys.stopFromEnter(); self?.end() }
         hud.onCancel = { [weak self] in self?.discard() }
         hud.onPaste = { [weak self] in self?.pasteLastNow() }
+        hud.onWaitingEscape = { [weak self] in self?.cancelWaiting() }
         hud.onNotes = { [weak self] in self?.openMeetingNotes() }
         hud.onSettings = { [weak self] in self?.openSettings() }
         hud.onDismissPopup = { [weak self] in
@@ -3790,9 +3936,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         edits.enqueue { [weak self] in
             guard let self, self.session == nil, self.delivery == gen else { return }
             let focus = Insert.focus()
-            guard focus.kind != .notText else {
-                self.hud.flash("Click into a text box, then press ⌃⌥V", for: 2.5)
-                Log.note("paste last: cursor not in a text box (\(focus.role))")
+            let browser = FocusGate.browsers.contains(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "")
+            guard !DictationEnding.waitRefuses(kind: focus.kind, inBrowser: browser, ownWindow: Insert.ownWindowInFront) else {
+                self.holdForClick(e.text, requireFreshClick: true, preferPaste: true, exactPaste: true)
+                Log.note("paste last: cursor not in a text box (\(focus.role)), waiting for a click")
                 return
             }
             if Insert.pasteBusy { self.hud.flash("Still pasting. Press ⌃⌥V again in a second", for: 2); return }

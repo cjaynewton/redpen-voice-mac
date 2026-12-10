@@ -15,6 +15,7 @@ final class HUD {
     var onFinish: () -> Void = {}
     var onCancel: () -> Void = {}
     var onPaste: () -> Void = {}
+    var onWaitingEscape: () -> Void = {}
     var onNotes: () -> Void = {}
     var onSettings: () -> Void = {}
     var onKeepBarOnScreen: (Bool) -> Void = { _ in }
@@ -44,6 +45,7 @@ final class HUD {
     private var startBox: CGRect?
     private var wordAction: ((Bool) -> Void)?
     private var waitAction: ((Bool) -> Void)?
+    var isAsking: Bool { waitAction != nil }
     private var dismissedQuestion = false
     private var latest: CGFloat = 0, silentFor = 0.0
     private var listeningActive = false
@@ -176,7 +178,11 @@ final class HUD {
                 MainActor.assumeIsolated {
                     // Mouse input delivered locally belongs to Voice, including its other windows and menus.
                     if e.type == .keyDown, e.window !== self?.panel { self?.outside(e) }
-                    else if e.type == .keyDown, e.keyCode == 53 { self?.dismissExtras(); swallowed = true }
+                    else if e.type == .keyDown, e.keyCode == 53, let self {
+                        if self.isAsking { self.onWaitingEscape() }
+                        else { self.dismissExtras() }
+                        swallowed = true
+                    }
                 }
                 return swallowed ? nil : e
             }) { monitors.append(m) }
@@ -330,11 +336,25 @@ final class HUD {
         return true
     }
     func hideSuggestion() { if wordAction != nil { rest() } }
-    func ask(_ text: String, yes: String, no: String, action: @escaping (Bool) -> Void) {
+    func ask(_ text: String, yes: String, no: String, for seconds: TimeInterval? = nil,
+             action: @escaping (Bool) -> Void) {
         show(text, level: false); waitAction = action; box.choices = [yes, no]; layout()
+        if let seconds {
+            schedule(after: seconds) { hud in
+                guard hud.isAsking else { return }
+                hud.stopAsking()
+                Log.note("bar: waiting prompt hidden, words stay armed for click")
+            }
+        }
     }
-    func stopAsking() { if waitAction != nil || dismissedQuestion { rest() } }
-    var isShowing: Bool { dismissedQuestion || (panel.isVisible && box.state != .resting) }
+    func stopAsking() { if isAsking || dismissedQuestion { rest() } }
+
+    /// This panel never takes keyboard focus. A global Escape over the visible prompt can still cancel its wait.
+    func escapeOverWaitingPrompt() -> Bool {
+        guard isAsking, panel.isVisible, panel.frame.contains(NSEvent.mouseLocation) else { return false }
+        onWaitingEscape()
+        return true
+    }
 
     /// Dismissal never answers a recovery question, cancels recording, or consumes another app's typing.
     @discardableResult
