@@ -230,6 +230,14 @@ wiring_checks += [
     ("hidden idle orders out", "panel.orderOut(nil)" in block(hud_source, "func rest()")),
     ("stopped caption identifies why typing stopped", all(term in block(hud_source, "func stoppedTyping(") for term in ["captionText = line", "box.message = line"])),
     ("keep bar preference saved without replacing other config", "saved.keepBarOnScreen = on; saved.save()" in app_source),
+    ("hands-free reaches every successful draft completion",
+     block(app_source, "private func finishInStartBox(").count("hud.hide(handsFree: d.handsFree)") == 1
+     and block(app_source, "private func finishDrafts(").count("hud.hide(handsFree: d.handsFree)") == 1
+     and block(app_source, "private func finishLongDrafts(").count("hud.hide(handsFree: d.handsFree)") == 1
+     and block(app_source, "private func finishInStartBox(").count("hud.hide()") == 0
+     and block(app_source, "private func finishLongDrafts(").count("hud.hide()") == 0
+     and block(app_source, "private func finishDrafts(").count("hud.hide()") == 1
+     and "myDrafting?.handsFree = handsFree" in ending),
 ]
 for name, passed in wiring_checks:
     if not passed:

@@ -57,6 +57,7 @@ final class HUD {
     private let defaults: UserDefaults
     private let observesEvents: Bool
     private var frozen = false
+    private var resizeAnimatable = false
     private static let restBreathKey = "quietInkRestBreath"
     private var showTimer: Bool { defaults.bool(forKey: "VoiceTrial.showTimer") }
     private var tuckAtEdge: Bool { (defaults.object(forKey: "VoiceTrial.tuckAtEdge") as? Bool) ?? true }
@@ -494,11 +495,14 @@ final class HUD {
         box.setAccessibilityHelp(box.tucked ? "Voice is tucked here. Click or hover to reveal it." : "Drag to move. Click the mark for recording controls. Right-click for more options.")
         let size = box.desiredSize(maxWidth: max(48, screen.visibleFrame.width - 16))
         var fitted = placements.frame(on: id, visible: screen.visibleFrame, size: size)
-        if box.state == .done && !box.dragged {
-            // Give the ripple vertical room while holding the compact filament's centre.
-            fitted.origin.y = max(screen.visibleFrame.minY, fitted.minY - (size.height - box.railHeight) / 2)
+        if box.state == .done {
+            // The ripple canvas grows around the mark's own centre, wherever the bar sits.
+            let rail = placements.frame(on: id, visible: screen.visibleFrame,
+                                        size: CGSize(width: size.width, height: box.railHeight))
+            fitted.origin.y = rail.midY - size.height / 2
         }
-        let animate = animated && panel.isVisible && !box.reducedMotion && !frozen && !dragging && box.state != .done
+        resizeAnimatable = animated && !dragging && box.framed
+        let animate = resizeAnimatable && panel.isVisible && !box.reducedMotion && !frozen
         panel.setFrame(fitted, display: false, animate: animate)
         box.rebuildControls()
         panel.invalidateShadow()
@@ -741,8 +745,16 @@ final class HUD {
                                   charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)
         if let esc { hud.box.keyDown(with: esc) }
         check("Escape collapses controls without cancelling", !hud.box.controlsOpen && hud.box.state == .listening && cancelled == 1)
-        defaults.set(true, forKey: "VoiceTrial.showTimer"); hud.layout(animated: false); capture("trial-timer")
+        defaults.set(true, forKey: "VoiceTrial.showTimer"); hud.layout(animated: false)
+        let timerShot = capture("trial-timer")
         check("explicit timer stays 164x40", hud.panel.frame.size == CGSize(width: 164, height: 40))
+        let clockBand = CGRect(x: 112, y: 8, width: 52, height: 24)
+        check("bare timer reads on a white page", hasInk(timerShot, within: clockBand) {
+            $0.alphaComponent * max($0.redComponent, $0.greenComponent, $0.blueComponent) + (1 - $0.alphaComponent) <= 0.55
+        })
+        check("bare timer reads on a dark page", hasInk(timerShot, within: clockBand) {
+            $0.alphaComponent > 0.8 && min($0.redComponent, $0.greenComponent, $0.blueComponent) > 0.85
+        })
         defaults.set(false, forKey: "VoiceTrial.showTimer")
         hud.caption("These are the actual words shown on the bar."); capture("trial-live-caption")
         check("live caption does not grow the bar", hud.box.shownMessage.isEmpty && hud.panel.frame.size == CGSize(width: 116, height: 40))
@@ -833,6 +845,47 @@ final class HUD {
             check("recording never tucked", !hud.box.tucked && hud.panel.frame.width == 116)
             hud.perform("centre"); capture("trial-centre-again")
             check("centre clears only current placement", hud.placements.position(on: hud.displayID(screen)) == nil && hud.panel.frame.width == 116)
+            // Fix A: bare-mark transitions never block on animated panel resizes; framed surfaces still may.
+            hud.show("", level: true); hud.writing(); hud.hide(); hud.show("", level: true)
+            check("press during Done resizes at once", !hud.resizeAnimatable && hud.panel.frame.height == 40)
+            defaults.set(true, forKey: "VoiceTrial.showTimer")
+            hud.show("", level: true); hud.writing()
+            check("timed release resizes at once", !hud.resizeAnimatable && hud.panel.frame.width == 116)
+            defaults.set(false, forKey: "VoiceTrial.showTimer")
+            hud.keepBarOnScreen = true
+            hud.show("", level: true); hud.writing(); hud.hide(); hud.hideAt?.perform()
+            check("Done returns to visible rest at once", hud.box.state == .resting && !hud.resizeAnimatable && hud.panel.frame.height == 40)
+            hud.keepBarOnScreen = false
+            hud.flash("Didn’t catch that", for: 2.5); hud.show("", level: true)
+            check("press over a notice resizes at once", !hud.resizeAnimatable)
+            hud.show("", level: true); hud.perform("options")
+            check("controls row may still animate open", hud.resizeAnimatable)
+            hud.dismissExtras()
+            hud.show("No sound from Scarlett", level: false)
+            check("notice may still animate open", hud.resizeAnimatable)
+            // Fix D: Done ripple canvas centres on the rail's own centre at every saved placement.
+            let id = hud.displayID(screen), visible = screen.visibleFrame
+            hud.keepBarOnScreen = true
+            let anchorCases: [(String, CGFloat?)] = [
+                ("default", nil), ("bottom", visible.minY + 20), ("middle", visible.midY), ("top", visible.maxY - 20)
+            ]
+            for (name, y) in anchorCases {
+                if let y {
+                    hud.placements.save(center: CGPoint(x: visible.midX, y: y), on: id, visible: visible, dock: false)
+                } else {
+                    hud.placements.reset(id)
+                }
+                hud.show("", level: true); hud.writing()
+                let wx = hud.panel.frame.midX, wy = hud.panel.frame.midY
+                hud.hide()
+                let dx = hud.panel.frame.midX, dy = hud.panel.frame.midY, dh = hud.panel.frame.height
+                hud.hideAt?.perform()
+                let rx = hud.panel.frame.midX, ry = hud.panel.frame.midY
+                check("ink holds its place through finishing, Done and rest (\(name))",
+                      wy == dy && dy == ry && wx == dx && dx == rx && dh == QuietInkMotion.completionHeight)
+            }
+            hud.placements.reset(id)
+            hud.keepBarOnScreen = false
         }
         hud.keepBarOnScreen = true; hud.rest(); hud.perform("start")
         check("idle click original start", started == 1)

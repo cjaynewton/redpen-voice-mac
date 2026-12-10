@@ -151,8 +151,10 @@ final class TalkingBarView: NSView {
         }
     }
 
+    var framed: Bool { !tucked && (controlsOpen || microphoneWarning || !shownMessage.isEmpty || !choices.isEmpty) }
+
     private func workshopLayout(width: CGFloat) -> WorkshopLayout? {
-        guard !tucked, controlsOpen || microphoneWarning || !shownMessage.isEmpty || !choices.isEmpty else {
+        guard framed else {
             return nil
         }
         let inset = Self.shadowInset, pad = Self.padding, row = Self.rowHeight
@@ -391,7 +393,7 @@ final class TalkingBarView: NSView {
             let timed = showTimer && (state == .resting || state == .listening)
             let center = CGPoint(x: bounds.midX - (timed ? 24 : 0), y: bounds.midY)
             drawMark(at: center, scale: 1, in: cg)
-            if timed { drawClock(at: CGPoint(x: center.x + 58, y: center.y)) }
+            if timed { drawClock(at: CGPoint(x: center.x + 58, y: center.y), unframed: true) }
         }
     }
 
@@ -422,14 +424,22 @@ final class TalkingBarView: NSView {
         cg.restoreGState()
     }
 
-    private func drawClock(at point: CGPoint) {
+    private func drawClock(at point: CGPoint, unframed: Bool = false) {
         let clock = "\(seconds / 60):\(String(format: "%02d", seconds % 60))"
-        let attrs: [NSAttributedString.Key: Any] = [
+        var attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 14, weight: .medium),
             .foregroundColor: Self.text.withAlphaComponent(0.86)
         ]
-        (clock as NSString).draw(at: CGPoint(x: point.x, y: point.y - (clock as NSString).size(withAttributes: attrs).height / 2),
-                                withAttributes: attrs)
+        let origin = CGPoint(x: point.x, y: point.y - (clock as NSString).size(withAttributes: attrs).height / 2)
+        if unframed {
+            let shadow = NSShadow()
+            shadow.shadowColor = NSColor.black.withAlphaComponent(0.9)
+            shadow.shadowBlurRadius = 2
+            shadow.shadowOffset = .zero
+            attrs[.shadow] = shadow
+            (clock as NSString).draw(at: origin, withAttributes: attrs)
+        }
+        (clock as NSString).draw(at: origin, withAttributes: attrs)
     }
 
     private func drawMark(at center: CGPoint, scale: CGFloat, in cg: CGContext) {
