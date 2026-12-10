@@ -996,7 +996,9 @@ check("box.sentAndCleared", !BoxMatch.same(start: start, now: start, nowText: ""
 check("box.otherBoxSameWindow", !BoxMatch.same(start: start, now: BoxPrint(role: "AXTextArea", identifier: nil, frame: CGRect(x: 100, y: 200, width: 300, height: 40), text: nil), nowText: "Hello there", sameElement: false))
 check("box.newElementSameBoxGrew", BoxMatch.same(start: start, now: BoxPrint(role: "AXTextArea", identifier: nil, frame: CGRect(x: 100, y: 760, width: 600, height: 80), text: nil), nowText: "Hello there", sameElement: false))
 check("box.sameId", BoxMatch.same(start: BoxPrint(role: "AXTextArea", identifier: "composer", frame: nil, text: "x", title: "Notes"), now: BoxPrint(role: "AXTextArea", identifier: "composer", frame: nil, text: nil, title: "Notes"), nowText: "x", sameElement: false))
-check("box.unreadableOther", !BoxMatch.same(start: BoxPrint(role: "AXTextArea", identifier: "c", frame: f0, text: nil), now: BoxPrint(role: "AXTextArea", identifier: "c", frame: f0, text: nil), nowText: nil, sameElement: false))
+let unreadableBox = BoxPrint(role: "AXTextArea", identifier: "c", frame: f0, text: nil, title: "Notes")
+check("box.unreadableOther", BoxMatch.failure(start: unreadableBox, now: unreadableBox, nowText: nil, sameElement: false) == .text)
+check("box.unreadableSameElement", BoxMatch.same(start: unreadableBox, now: unreadableBox, nowText: nil, sameElement: true))
 
 // Growing/moving composers and changing titles are harmless in the same window and conversation.
 let t3Start = BoxPrint(role: "AXTextArea", identifier: "composer", frame: f0, text: "", title: "Thread", url: "t3://thread-1")

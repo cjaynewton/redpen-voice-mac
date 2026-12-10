@@ -61,13 +61,15 @@ func finishInBoxChecks(_ check: (String, Bool) -> Void) {
     check("finish.unicodeLiteral", FinishInBox.span(of: "Café", in: "Cafe\u{0301}") == nil)
     check("finish.whitespaceLiteral", FinishInBox.span(of: "one two", in: "one  two") == nil)
     check("finish.noPartialWord", FinishInBox.span(of: "word", in: "sword") == nil)
+    check("finish.noPartialNumber", FinishInBox.span(of: "Room 2", in: "Room 21") == nil)
+    check("finish.punctuationEndsSpan", FinishInBox.span(of: "End.", in: "End.Next") == NSRange(location: 0, length: 4))
     check("finish.noPartialGrapheme", FinishInBox.span(of: "👩", in: "👩‍💻") == nil)
     let emoji = "Mine 🎉 Voice words tail"
     check("finish.utf16Span", FinishInBox.span(of: " Voice words", in: emoji) == NSRange(location: 7, length: 12))
     func resumes(focused: Bool = true, sent: Bool = false, edited: Bool = false, key: Bool = false,
                  uncertain: Bool = false, long: Bool = false, age: Double = 0.15, cursor: Int = 15,
-                 value: String = "old Voice words") -> Bool {
-        FinishInBox.mayResume(typed: typed, expected: "old Voice words", actual: value, cursor: NSRange(location: cursor, length: 0),
+                 value: String? = nil, draft: String = typed, expected: String = "old Voice words") -> Bool {
+        FinishInBox.mayResume(typed: draft, expected: expected, actual: value ?? expected, cursor: NSRange(location: cursor, length: 0),
             focused: focused, sent: sent, userEdited: edited, keyPressed: key, uncertain: uncertain, longTalk: long, mouseAge: age)
     }
     check("finish.resumeAtOwnEnd", resumes())
@@ -80,6 +82,10 @@ func finishInBoxChecks(_ check: (String, Bool) -> Void) {
     check("finish.noResumeLong", !resumes(long: true))
     check("finish.noResumeBeforeSettle", !resumes(age: 0.149))
     check("finish.noResumeChangedValue", !resumes(value: "old Voice words more"))
+    check("finish.noResumeMissingDraft", !resumes(draft: " Missing words"))
+    check("finish.resumeBeforeFirstDraftAtZero", resumes(cursor: 0, draft: "", expected: "🎉"))
+    check("finish.resumeBeforeFirstDraftAtUTF16End", resumes(cursor: 2, draft: "", expected: "🎉"))
+    check("finish.noResumeBeforeFirstDraftPastEnd", !resumes(cursor: 3, draft: "", expected: "🎉"))
     let caret = NSRange(location: 3, length: 0)
     func paste(_ first: String?, _ settled: String?, same: Bool = true, pasted: Bool = false, cursor: NSRange? = nil) -> Bool {
         FinishInBox.mayPaste(before: "old", first: first, settled: settled, range: caret,
@@ -117,6 +123,7 @@ func finishInBoxChecks(_ check: (String, Bool) -> Void) {
     // None of the early words left: the whole checked text goes in.
     check("d1603.draftsDeletedLandsWhole", land("one two three", "One two three four.", "Mine only") == .whole)
     check("d1603.fewCommonWordsLandsWhole", land("the plan for today is", "The plan for today is set.", "the") == .whole)
+    check("d1603.exactlyHalfEarlyWordsLandsRest", land("one two", "One two three.", "one") == .rest("three."))
     // Never twice: the checked text is already there, after a swap Voice couldn't confirm or a late draft.
     check("d1603.alreadyAfterSwap", land(" one two", "One two three.", "Mine One two three.") == .already)
     check("d1603.alreadySameWords", land(" one two", "one two", "Mine one two") == .already)
@@ -143,6 +150,10 @@ func finishInBoxChecks(_ check: (String, Bool) -> Void) {
           && FinishInBox.wordsAfter(early: "one two", checked: "One two.") == nil
           && FinishInBox.wordsAfter(early: "", checked: " One two. ") == "One two."
           && FinishInBox.wordsAfter(early: "one too three", checked: "One two, three four.") == "four.")
+    check("d1603.oneEarlyWordMatchesAtEnd", FinishInBox.wordsAfter(early: "one", checked: "Well, one.") == nil)
+    check("d1603.lastEarlyWordMatchesAtStart", FinishInBox.wordsAfter(early: "one two", checked: "Two three four.") == "three four.")
+    check("d1603.twoEarlyWordsRejectWrongPredecessor",
+          FinishInBox.wordsAfter(early: "one two", checked: "Well, two one two three.") == "three.")
     // 2. Another conversation or another box: only an exact span counts, otherwise the whole dictation lands there.
     check("d1603.otherBoxEmptyLandsWhole", land("one two", "One two three.", "", same: false) == .whole)
     check("d1603.otherBoxCommonWordsLandWhole", land("one two three", "One two three four.", "one TWO, three", same: false) == .whole)
@@ -173,6 +184,14 @@ func finishInBoxChecks(_ check: (String, Bool) -> Void) {
     check("d1603.swapHalfRetypedIsFinished", recover("Mine One t") == .finish(NSRange(location: 4, length: 6)))
     check("d1603.swapHalfDoneKeepsTextAfterIt", FinishInBox.unfinished(asLeft: "Mine one two tail", range: swapRange, fixed: " One two.", actual: "Mine One tail") == NSRange(location: 4, length: 4)
           && FinishInBox.unfinished(asLeft: "Mine one two tail", range: swapRange, fixed: " One two.", actual: "Mine One tale") == nil)
+    check("d1603.unfinishedSwapAtStartOfBox",
+          FinishInBox.unfinished(asLeft: "one two tail", range: NSRange(location: 0, length: 7), fixed: "One two.", actual: "one tail") == NSRange(location: 0, length: 3))
+    check("d1603.emptySwapRangeIsNotAnUnfinishedSwap",
+          FinishInBox.unfinished(asLeft: "Mine tail", range: NSRange(location: 4, length: 0), fixed: " one two", actual: "Mine one tail") == nil)
+    check("d1603.fullOldTextIsNotAnUnfinishedSwap",
+          FinishInBox.unfinished(asLeft: "Mine one two tail", range: swapRange, fixed: " One two.", actual: "Mine one two tail") == nil)
+    check("d1603.fullNewTextIsNotAnUnfinishedSwap",
+          FinishInBox.unfinished(asLeft: "Mine one two tail", range: swapRange, fixed: " One two.", actual: "Mine One two. tail") == nil)
     check("d1603.swapSpacingChangedIsReread", recover("Mine one  two") == .reread)
     check("d1603.swapYourEditIsReread", recover("Yours one two") == .reread && recover("Mine one two and more") == .reread)
     check("d1603.swapUnreadableIsReread", FinishInBox.afterFailedSwap(wanted: "x", asLeft: "y", actual: nil, retried: false) == .reread)
