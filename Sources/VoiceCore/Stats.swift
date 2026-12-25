@@ -124,13 +124,14 @@ public final class StatsStore {
     }
 }
 
-/// Where a finished dictation goes (D-825, D-837): into the history as you chose to keep it, and into the day's
-/// numbers always.
+/// Where a finished dictation goes (D-825, D-837): into the history as you chose to keep it and into the day's
+/// numbers, unless the user reset the counts while this save was queued.
 public enum Dictations {
-    public static func record(_ e: Entry, keep: String, history: History, stats: StatsStore, engine: String, calendar: Calendar = .current) {
+    public static func record(_ e: Entry, keep: String, history: History, stats: StatsStore, engine: String,
+                              calendar: Calendar = .current, countStats: Bool = true) {
         if keep != "none" { history.append(e) }
         if keep == "week" { history.apply(keep: keep, now: e.date) }
-        stats.add(words: e.words, seconds: e.seconds, engine: engine, date: e.date, calendar: calendar)
+        if countStats { stats.add(words: e.words, seconds: e.seconds, engine: engine, date: e.date, calendar: calendar) }
     }
 }
 

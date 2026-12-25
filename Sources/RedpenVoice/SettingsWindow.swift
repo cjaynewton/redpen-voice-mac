@@ -165,7 +165,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
             Ink.registerFonts()
             let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 880, height: 720), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
             w.title = "Redpen Voice"
-            w.contentView = NSHostingView(rootView: SettingsView(model: model, initialSection: requested ?? "General").buttonBorderShape(.roundedRectangle(radius: 4)))
+            let view = SettingsView(model: model, initialSection: requested ?? "General",
+                                    invokingScreen: { [weak w] in w?.screen })
+            w.contentView = NSHostingView(rootView: view.buttonBorderShape(.roundedRectangle(radius: 4)))
             w.contentMinSize = NSSize(width: 820, height: 500)
             w.center(); w.isReleasedWhenClosed = false; w.delegate = self
             window = w
@@ -179,6 +181,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
 
 struct SettingsView: View {
     @ObservedObject var model: SettingsModel
+    private let invokingScreen: () -> NSScreen?
     /// The on-this-Mac writer's download (D-1010), which carries on when the window closes.
     @ObservedObject private var writers = WriterDownloads.shared
     @State private var showTest = false
@@ -204,8 +207,9 @@ struct SettingsView: View {
     @AppStorage("VoiceIndicator.shape") private var indicatorShape = "ribbon"
     @AppStorage("VoiceIndicator.colour") private var indicatorColour = VoiceIndicator.defaultColour
 
-    init(model: SettingsModel, initialSection: String = "General") {
+    init(model: SettingsModel, initialSection: String = "General", invokingScreen: @escaping () -> NSScreen? = { nil }) {
         self.model = model
+        self.invokingScreen = invokingScreen
         _section = State(initialValue: Section(rawValue: initialSection) ?? .general)
     }
 
@@ -303,7 +307,10 @@ struct SettingsView: View {
             }
             Text("Drag to place it. Each screen remembers its position until Voice quits. Click the mark for Finish, Cancel and Settings.")
                 .font(.system(size: 13)).foregroundStyle(Ink.mid).fixedSize(horizontal: false, vertical: true).padding(.vertical, 16)
-            Button("Move to bottom centre") { NotificationCenter.default.post(name: Notification.Name("VoiceTrialBarCentreAgain"), object: nil) }
+            Button("Move to bottom centre") {
+                let id = invokingScreen()?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+                NotificationCenter.default.post(name: Notification.Name("VoiceTrialBarCentreAgain"), object: id)
+            }
         case .names:
             wordsRow
             row("Suggest words to add", "A recurring name, at most once a day after you finish talking.") {

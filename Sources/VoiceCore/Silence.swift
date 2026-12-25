@@ -20,11 +20,22 @@ public enum Silence {
         let sound = #"(?:music(?: playing)?|applause|silence|inaudible|blank_audio|sound[s]?|noise[s]?|typing|keyboard(?: click(?:s|ing)?| typing)?|clear(?:s|ing)? throat|"# + action + ")"
         let label = "(?:" + modifier + #"\s+)*"# + sound
         let pattern = #"(?i)(?:\*\s*"# + label + #"\s*\*|\[\s*"# + label + #"\s*\]|\(\s*"# + label + #"\s*\))"#
-        var out = text.replacingOccurrences(of: pattern, with: " ", options: .regularExpression)
+        var out = speakerDashes(text).replacingOccurrences(of: pattern, with: " ", options: .regularExpression)
         out = out.replacingOccurrences(of: #"\s{2,}"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespaces)
         if out.allSatisfy({ $0.isPunctuation || $0.isWhitespace }) { return "" }
         let bare = out.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
         if peak < quietPeak, invented.contains(bare) { return "" }
+        return out
+    }
+
+    /// Whisper learned from subtitles, where a dash marks a new speaker, so it now and then starts the text or a
+    /// sentence with "- ". In a chat box that reads as a bullet nobody asked for (D-2840: 35 of 2,043 dictations
+    /// from Nov 23 to Dec 11 started with one). Only a dash standing alone at the very start, or right after a
+    /// sentence's end mark, goes. Hyphens inside words and dashes between words stay.
+    public static func speakerDashes(_ text: String) -> String {
+        let dash = #"[-\x{2013}\x{2014}]+"#
+        var out = text.replacingOccurrences(of: #"^\s*"# + dash + #"\s+(?=\S)"#, with: "", options: .regularExpression)
+        out = out.replacingOccurrences(of: #"([.!?\x{2026}])\s+"# + dash + #"\s+(?=\S)"#, with: "$1 ", options: .regularExpression)
         return out
     }
 }

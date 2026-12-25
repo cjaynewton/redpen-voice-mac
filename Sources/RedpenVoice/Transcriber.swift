@@ -713,8 +713,25 @@ final class Transcriber {
 
         /// The pieces already written while you talked, in order.
         var written: [String] { pieces }
-        /// True when the last quarter second was quiet: you had already stopped talking when you let go.
-        var endedQuiet: Bool { let a = recorded; return a.count > Chunker.rate / 2 && Chunker.endsQuiet(a, from: 0, seconds: 0.25) }
+        /// Keep capturing a trailing syllable. Require fresh PCM before shortening the wait, so a delayed mic
+        /// buffer or an engine without a sample history can't look like a quiet release.
+        func waitForReleaseTail() async {
+            let clock = ContinuousClock()
+            let start = clock.now
+            let (initialSamples, quiet) = {
+                let reference = recorded
+                return (reference.count, EndingTail.ReleaseQuiet(reference: reference))
+            }()
+            let cap = start + .milliseconds(500)
+            for ms in stride(from: 50, through: 500, by: 50) {
+                try? await clock.sleep(until: start + .milliseconds(ms))
+                guard !Task.isCancelled, clock.now < cap else { return }
+                if ms >= 100 {
+                    let audio = recorded
+                    if audio.count - initialSamples >= Chunker.rate / 10, quiet.isQuiet(audio) { return }
+                }
+            }
+        }
 
         /// This dictation's audio (Whisper only), for learning how you talk.
         var recorded: [Float] { lock.withLock { samples } }
@@ -1061,6 +1078,7 @@ final class Transcriber {
                 }
                 let speechSeconds = FastFinish.speechSeconds(audio)
                 let useFast = FastFinish.usesFast(enabled: fastFinisher != nil, available: fastFinisher != nil,
+                                                   uncheckedSamples: finalAudio.count,
                                                    speechSeconds: speechSeconds)
                 var tailCheck = EndingTail(audio, from: min(cut, audio.count))
                 defer { Log.note(tailCheck.logLine) }
@@ -1084,7 +1102,7 @@ final class Transcriber {
                         // Keep every already checked piece. Only the uncommitted tail changes engine.
                         let fastText = finalAudio.isEmpty ? "" : try await Transcriber.parakeetText(fastFinisher, finalAudio)
                         if fastText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                           FastFinish.speechSeconds(finalAudio) > 0 {
+                           tailCheck.hasSpeech {
                             Log.note("ending fast fallback: reason=2")
                         } else if tailCheck.keepFast(fastText) {
                             tail = fastText
@@ -1260,7 +1278,19 @@ final class Transcriber {
             try await Task.sleep(for: .milliseconds(100))
         }
         let released = Date()
-        try await Task.sleep(for: .milliseconds(s.endedQuiet ? 100 : 500))
+        // Feed the quiet a live mic would still capture during the release wait.
+        let releaseAudio = Task {
+            for _ in 0..<10 {
+                try await Task.sleep(for: .milliseconds(50))
+                let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 800)!
+                buffer.frameLength = 800
+                buffer.floatChannelData![0].update(repeating: 0, count: 800)
+                s.push(buffer)
+            }
+        }
+        await s.waitForReleaseTail()
+        releaseAudio.cancel()
+        _ = try? await releaseAudio.value
         let begin = Date()
         let text = try await s.finish()
         let engine = Log.ms(Date().timeIntervalSince(begin)), done = Log.ms(Date().timeIntervalSince(released))

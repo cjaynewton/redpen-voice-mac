@@ -534,3 +534,9 @@
 
 - A proven finishing refusal waits for a new click, including when a text box is still focused. An accepted but unreadable Accessibility edit is uncertain. The waiting prompt expires after eight seconds, and the words can remain armed for ten minutes.
 - Live edits require the original app, window, element and conversation. Once a mismatch is observed, the dictation's live edits stay stopped. The ending still uses the existing exact recovery rules and observed-send checks.
+
+## 2026-12-21 [codex] Interrupted whole-dictation retry
+
+- Installed 835a484 logged live wireless mic audio and 49 words at 12:26 Toronto. The first insertion was interrupted with no change, the retry stopped after a partial change, and delivery was uncertain. Reconnection as a cause remains unproven.
+- After unchanged reads, a whole retry over 20 UTF-16 units now waits 150 ms and uses one guarded paste. A late original-box change or unreadable original prevents automatic replay. An unconfirmed paste can leave the words on the clipboard, as with the existing paste fallback.
+- Synthetic replay failed on the old adapter and passed on the new one. Synchronize interrupts to retry start because the original attempt may include two 150 ms waits. 948 integration and 35 mic checks passed on final run. One earlier overlapping mic timing check failed under load and passed on two subsequent runs. Swift tests had 133 passes and one offline benchmark skip. Physical reconnect and real T3 insertion remain untested. No installation.

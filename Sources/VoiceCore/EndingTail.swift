@@ -59,6 +59,27 @@ public struct EndingTail {
 
     public mutating func recordPadding(_ samples: Int) { paddedSamples = samples }
 
+    /// Set the release's quiet threshold from the whole recording, then check the last quarter second at each poll.
+    public struct ReleaseQuiet {
+        private let threshold: Double
+        private let firstSpeechEnd: Int?
+
+        public init(reference: [Float]) {
+            let levels = Chunker.levels(reference, from: 0)
+            let quiet = levels.isEmpty ? Float.infinity : Chunker.quietLevel(levels)
+            threshold = Double(quiet)
+            firstSpeechEnd = levels.firstIndex { $0 > quiet }.map { ($0 + 1) * Chunker.frame }
+        }
+
+        public func isQuiet(_ audio: [Float]) -> Bool {
+            let tailSamples = Chunker.rate / 4
+            guard audio.count > Chunker.rate / 2,
+                  let firstSpeechEnd, firstSpeechEnd <= audio.count - tailSamples else { return false }
+            let tail = EndingTail.levels(in: audio.suffix(tailSamples))
+            return !tail.unclear && tail.rms <= threshold
+        }
+    }
+
     public var logLine: String {
         let seconds = String(format: "%.3f", Double(sampleCount) / Double(Chunker.rate))
         let level = String(format: "peak=%.6f rms=%.6f", peak, loudestFrameRMS)

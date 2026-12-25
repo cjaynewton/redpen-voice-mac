@@ -50,11 +50,16 @@ prepare = block(app_source, "private func prepareStart(")
 cancel = block(app_source, "private func cancel(")
 mic_tail = block(app_source, "private func finishMicTail(")
 ending = block(app_source, "private func end(at")
+hud_transition = block(hud_source, "private func transition(_ state: TalkingBar.State, on")
+hud_present = block(hud_source, "private func present(")
+hud_idle = block(hud_source, "private func rest(on screen:")
 wiring_checks = [
     ("bar on first accepted down before recorder attach", begin.index('hud.show("", level: true)') < begin.index("attachPressMic(capture)")),
     ("capture attaches before yielding setup", begin.index("attachPressMic(capture)") < begin.index("DispatchQueue.main.async { [weak self] in self?.prepareStart")),
     ("no target/media discovery or delayed HUD on start path", all(term not in begin for term in ["Insert.focus", "boxPrint", "playingApps()", "SoundTap.loudness", "asyncAfter", "loadNames", "engine.session("])),
-    ("HUD orders on initial show", "panel.orderFrontRegardless()" in block(hud_source, "func show(") or ("transition(" in block(hud_source, "func show(") and "panel.orderFrontRegardless()" in block(hud_source, "private func transition("))),
+    ("HUD orders on initial show", "transition(" in block(hud_source, "func show(")
+     and "present(" in hud_transition and "orderFront()" in hud_present
+     and "panel.orderFrontRegardless()" in block(hud_source, "private func orderFront(")),
     ("capture promotion needs confirmation and bounded target result", "capture.confirmed, capture.targetDone" in block(app_source, "private func activateIfReady(")),
     ("media action is gated by gesture not timer alone", "if keys.mediaAllowed, !waitForTarget || pendingStart == nil" in confirmed and "whenMediaConfirmed(" in media),
     ("no blanket opening zeroing in app media path", "silence(upTo:" not in media),
@@ -62,7 +67,7 @@ wiring_checks = [
     ("SoundTap setup off caller", "setup.async { listen(next) }" in (ROOT / "Sources/RedpenVoice/SoundTap.swift").read_text()),
     ("pending tap disposable on every cancel reason", "onCancel(state.cancelReason)" in hold_source and "cancel(disposableTap: pending?.confirmed == false || reason != .otherKey)" in cancel),
     ("old ending waits for entire pending tap window", "onPendingTap(until)" in hold_source and "keys.onPendingTap =" in app_source and "deliveries.deferTap(until:" in app_source and "deliveries.confirm()" in block(app_source, "private func confirmStart()")),
-    ("recorder serializes pre-roll before live buffer", block(recorder_source, "func begin(").index("for b in pre { onBuffer(b) }") < block(recorder_source, "func begin(").index("lock.unlock()")),
+    ("recorder serializes pre-roll before live buffer", block(recorder_source, "func begin(").index("for entry in pre { onBuffer(entry.buffer) }") < block(recorder_source, "func begin(").index("lock.unlock()")),
     ("default mic moves after the release tail, never during pending capture", "pendingStart == nil" in block(app_source, "private func remicIfDefaultMoved(") and 'remicIfDefaultMoved(reason: "input moved while talking")' in mic_tail and "self.finishMicTail(" in ending),
     ("input tracking starts on first down and is carried into drafts", "keys.trackDraft(since: capture.beganUptime)" in begin and "input: capture.input" in activate),
     ("late target cannot ignore real typing", "capture.input?.snapshot().typingAt == nil" in block(app_source, "private func startTargetUnchanged(")),
@@ -227,7 +232,8 @@ wiring_checks += [
     ("async ending quiet check filters own clicks", "ownLeftClickTimes: clicks.left" in block(app_source, "private static func userQuietSinceAsync(")),
     ("in-flight completion exemption is only on insertion", "completingDraft: true" in block(app_source, "private func typeDraft(") and app_source.count("completingDraft: true") == 1),
     ("posted prefix uses exact count", "text: padded, postedUTF16: typedCount" in insert_source),
-    ("hidden idle orders out", "panel.orderOut(nil)" in block(hud_source, "func rest()")),
+    ("hidden idle orders out", "rest(on:" in block(hud_source, "func rest()")
+     and "hud.orderOut()" in hud_idle and "panel.orderOut(nil)" in block(hud_source, "private func orderOut(")),
     ("stopped caption identifies why typing stopped", all(term in block(hud_source, "func stoppedTyping(") for term in ["captionText = line", "box.message = line"])),
     ("keep bar preference saved without replacing other config", "saved.keepBarOnScreen = on; saved.save()" in app_source),
     ("hands-free reaches every successful draft completion",
@@ -434,8 +440,10 @@ enum Insert {
     typealias ExpectedEdit = (element: AXUIElement, before: String, range: NSRange, inserted: String, expected: String)
     static var context = ["same chat"]
     static func pasteContext(_ e: AXUIElement) -> [String] { context }
-    static func paste(_ words: String, shape: PasteShape, while still: () -> Bool) async -> PasteResult {
-        guard still() else { return .init(landed: false) }
+    static var onBeforePost: (() -> Void)?
+    static func paste(_ words: String, shape: PasteShape, beforePost: () -> Bool, while still: () -> Bool) async -> PasteResult {
+        onBeforePost?()
+        guard still(), beforePost() else { return .init(landed: false) }
         pasteCalls += 1; box += words
         return .init(landed: true, posted: true)
     }
@@ -577,7 +585,8 @@ final class Calls: @unchecked Sendable {
             let beforeWhisper = FakeASR.count
             let beforeLog = Log.recorded.count
             let result = try await ending.finish()
-            let expectedFast = enabled && seconds == 5
+            // Both talks leave the same unchecked tail below the eight-second limit.
+            let expectedFast = enabled
             let exactCalls = FakeASR.lock.withLock {
                 FakeASR.fastAudio.dropFirst(beforeFast).elementsEqual(expectedFast ? [tail] : [])
                 && FakeASR.whisperAudio.dropFirst(beforeWhisper).elementsEqual([tail])
@@ -808,6 +817,53 @@ final class Calls: @unchecked Sendable {
         let finishRevoked = await Insert.finishingText(" complete", while: { owns })
         await revoke.value
         check("finishing adapter new dictation vetoes paste", !finishRevoked && Insert.pasteCalls == 0 && Insert.box == "old")
+        // Dec 21: first post missed, click interrupted it, then another input cut the retry short.
+        let sentence = String(repeating: " synthetic", count: 49)
+        func interruptFirstChunk() {
+            Insert.reset("old")
+            Insert.dropTyping = true
+            Insert.onTypeChunk = {
+                Insert.onTypeChunk = nil
+                Insert.dropTyping = false
+                CGEventSource.times[.leftMouseDown] = ProcessInfo.processInfo.systemUptime
+            }
+        }
+        interruptFirstChunk()
+        let recovered = await Insert.finishingText(sentence, while: { true })
+        check("interrupted whole retry uses one paste without retyping chunks",
+              recovered && Insert.finishVerified && Insert.box == "old" + sentence &&
+              Insert.typed.utf16.count == 20 && Insert.pasteCalls == 1)
+        for change in ["key", "focus", "cursor", "late", "sent"] {
+            interruptFirstChunk()
+            var active = true
+            // Synchronize with the retry snapshot, independent of the first attempt's delayed reads.
+            let logStart = Log.recorded.count
+            let interrupt = Task { @MainActor in
+                for _ in 0..<1000 {
+                    if Log.recorded.dropFirst(logStart).contains(where: { $0.hasPrefix("finish typing: stopped before") }) { break }
+                    try? await Task.sleep(for: .milliseconds(2))
+                }
+                switch change {
+                case "key": CGEventSource.times[.keyDown] = ProcessInfo.processInfo.systemUptime
+                case "focus": Insert.context = ["another chat"]
+                case "cursor": Insert.cursorOverride = NSRange(location: 0, length: 0)
+                case "late": Insert.box += " synthetic"
+                default: active = false
+                }
+            }
+            let result = await Insert.finishingText(sentence, while: { active })
+            await interrupt.value
+            check("retry refuses changed " + change, !result && Insert.pasteCalls == 0 &&
+                  Insert.typed.utf16.count == 20 && Insert.box == (change == "late" ? "old synthetic" : "old"))
+            if change == "late" { check("late partial never arms click", Insert.finishUncertain && !Insert.finishLeftNothing) }
+        }
+        interruptFirstChunk()
+        Insert.onBeforePost = { Insert.box += " synthetic" }
+        let lateAtPost = await Insert.finishingText(sentence, while: { true })
+        Insert.onBeforePost = nil
+        check("late partial at paste boundary vetoes post and click",
+              !lateAtPost && Insert.finishUncertain && !Insert.finishLeftNothing &&
+              Insert.pasteCalls == 0 && Insert.box == "old synthetic")
         Insert.reset("My edit.  Voice words My pasted tail.")
         let span = FinishInBox.span(of: " Voice words", in: Insert.box)!
         Insert.cursorOverride = NSRange(location: NSMaxRange(span), length: 0)
@@ -1052,7 +1108,7 @@ final class Calls: @unchecked Sendable {
 
         // Actual Session routing, cleaned PCM, fallback, word processing and Escape.
         FakeASR.text = "um monika sends two reports"
-        for (seconds, enabled, expectedFast) in [(19.99, true, true), (20.0, true, true), (20.01, true, false), (3.0, false, false)] {
+        for (seconds, enabled, expectedFast) in [(12.0, true, true), (20.0, true, true), (20.1, true, false), (3.0, false, false)] {
             let short = Transcriber.Session(whisper: WhisperKit())
             if enabled { short.fastFinisher = AsrManager() }
             let audio = [Float](repeating: 0.1, count: Int(seconds * 16000))
@@ -1127,6 +1183,35 @@ final class Calls: @unchecked Sendable {
         check("fast ending preserves checked head and joins new tail", joinedResult == "Whisper checked head. Fast complete tail.")
         check("fast input starts at exact committed boundary", FakeASR.lock.withLock { FakeASR.fastAudio.last == Array((headAudio + newTail).dropFirst(checkedSamples)) })
         joinedFast.cancel()
+
+        let longFast = Transcriber.Session(whisper: WhisperKit())
+        longFast.fastFinisher = AsrManager()
+        let longHead = [Float](repeating: 0.1, count: 21 * 16000) + [Float](repeating: 0, count: 16000)
+        FakeASR.text = "Checked first piece."
+        longFast.stream(Chunker(minSeconds: 20))
+        push(longHead, to: longFast)
+        check("over twenty seconds committed by Whisper", try await until { longFast.written.count == 1 })
+        let longCut = FakeASR.lock.withLock { FakeASR.whisperAudio.last!.count }
+        push(newTail, to: longFast)
+        FakeASR.text = "Fast last piece."
+        let longResult = try await longFast.finish()
+        check("long talk uses fast only for unchecked ending", longResult == "Checked first piece. Fast last piece."
+              && FakeASR.lock.withLock { FakeASR.fastAudio.last == Array((longHead + newTail).dropFirst(longCut)) })
+        longFast.cancel()
+
+        let quietFast = Transcriber.Session(whisper: WhisperKit())
+        quietFast.fastFinisher = AsrManager()
+        FakeASR.text = "Checked first piece."
+        quietFast.stream(Chunker(minSeconds: 20))
+        push(longHead, to: quietFast)
+        check("quiet ending starts after a checked long head", try await until { quietFast.written.count == 1 })
+        push([Float](repeating: 0.0015, count: 16_000), to: quietFast)
+        FakeASR.fastEmpty = true
+        FakeASR.text = "Quiet last piece."
+        let quietResult = try await quietFast.finish()
+        check("empty fast result sends subthreshold PCM to Whisper", quietResult == "Checked first piece. Quiet last piece.")
+        FakeASR.fastEmpty = false
+        quietFast.cancel()
 
         // Actual checked-head sessions. The synthetic engine answers are deliberately different.
         for (name, addedAudio, enabled, fastText, whisperText, action, fastCalls, whisperCalls, expected) in [

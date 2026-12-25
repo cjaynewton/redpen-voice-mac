@@ -2,7 +2,7 @@ import AppKit
 import CoreText
 import VoiceCore
 
-/// The unframed Quiet Ink mark and its unified controls and notices.
+/// The Obsidian Aperture housing, waveform and native controls.
 @MainActor
 final class TalkingBarView: NSView {
     static func color(_ hex: UInt32) -> NSColor {
@@ -10,7 +10,7 @@ final class TalkingBarView: NSView {
                 blue: CGFloat(hex & 255) / 255, alpha: 1)
     }
     // The workshop is dark over other apps, regardless of the selected window appearance.
-    static var surface: NSColor { color(0x101116) }
+    static var surface: NSColor { color(0x111319) }
     static var text: NSColor { color(0xFAFAFA) }
     static var body: NSColor { color(0xCBD0D8) }
     static var mint: NSColor { color(0x8CF5C0) }
@@ -38,18 +38,16 @@ final class TalkingBarView: NSView {
 
     var state = TalkingBar.State.resting
     var indicatorShape = VoiceIndicator.Shape.ribbon
-    var indicatorColour = VoiceIndicator.colour(VoiceIndicator.defaultColour)
-    /// Only the embedded Settings preview supplies a backdrop. The floating HUD stays transparent.
-    var previewBackdrop: NSColor?
-    var style = "pen"
-    var small = false
-    var smallNeedsMessage = false
-    var showTimer = false
-    var dragged = false
-    var tucked = false
+    var indicatorColour = VoiceIndicator.colour(VoiceIndicator.defaultColour) {
+        didSet {
+            if indicatorColour != oldValue {
+                displayInk = VoiceIndicator.legibleInk(indicatorColour, on: Self.surface)
+            }
+        }
+    }
+    private var displayInk = VoiceIndicator.colour(VoiceIndicator.defaultColour)
     var recordingActive: Bool { state == .listening || (state == .needs && canKeepBar) }
     var hasRecordingControls: Bool { state == .listening || state == .writing || (state == .needs && canKeepBar) }
-    var compact: Bool { false }
     var microphoneWarning: Bool { state == .needs && message.hasPrefix("No sound from ") && choices.isEmpty }
     var controlsOpen: Bool { menuOpen && hasRecordingControls }
     var shownMessage: String {
@@ -73,33 +71,71 @@ final class TalkingBarView: NSView {
     var stateAge = 1.0
     var smooth: CGFloat = 0
     var reducedMotion = false
-    var handsFreeDone = false
+    var showTimer = false
+    var tucked = false
     var choices: [String] = []
     var canFinish = true
     var canCancel = true
     var canPaste = true
     var canKeepBar = false
-    var keepBarOnScreen = false
     var talkKey = "Fn"
     var onAction: (String) -> Void = { _ in }
+    var dragAnchor: (CGRect) -> CGPoint = { CGPoint(x: $0.midX, y: $0.midY) }
     var onDrag: (CGPoint, Bool) -> Void = { _, _ in }
     var onReveal: (Bool) -> Void = { _ in }
     private var buttons: [BarButton] = []
-    private var dragStart: CGPoint?
-    private var dragOrigin = CGPoint.zero
-    private var dragSize = CGSize.zero
+    private var dragStart: (pointer: CGPoint, anchor: CGPoint)?
+    private var dragDestination = CGPoint.zero
     private var pointerWasTucked = false
     private var moved = false
-    private var gripPressed = false
-    private var hoverGrip = false
     private var workshop: WorkshopLayout?
+    var detailsOpacity: CGFloat = 1 {
+        didSet {
+            for button in buttons { button.alphaValue = detailsOpacity }
+            needsDisplay = true
+        }
+    }
+    var dismissingDetails = false {
+        didSet { buttons.forEach { $0.setAccessibilityElement(!dismissingDetails) } }
+    }
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override var acceptsFirstResponder: Bool { true }
-    var railHeight: CGFloat { tucked ? 44 : 40 }
     var messageFrame: CGRect { workshop?.message ?? .zero }
     var workshopFrame: CGRect? { workshop?.surface }
+    var workshopText: String { workshop?.text ?? "" }
     var controlsWaveFrame: CGRect? { workshop?.wave }
+    var waveCenter: CGPoint {
+        switch state {
+        case .done: return CGPoint(x: bounds.midX, y: bounds.midY)
+        case .resting: return CGPoint(x: min(bounds.midX, QuietInkMotion.restingSize.width / 2), y: bounds.midY)
+        case .writing, .listening:
+            let x = min(bounds.midX, QuietInkMotion.talkingSize.width / 2)
+            let y = controlsOpen || workshop?.clock != nil ? max(bounds.midY, bounds.height - 27) : bounds.midY
+            return CGPoint(x: x, y: y)
+        case .message, .needs: return CGPoint(x: min(bounds.midX, 44), y: workshop?.wave?.midY ?? bounds.midY)
+        }
+    }
+
+    override func makeBackingLayer() -> CALayer {
+        let layer = super.makeBackingLayer()
+        layer.cornerRadius = 4
+        layer.cornerCurve = .continuous
+        layer.masksToBounds = true
+        return layer
+    }
+
+    var capsulePath: CGPath {
+        CGPath(roundedRect: bounds, cornerWidth: 4, cornerHeight: 4, transform: nil)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        guard capsulePath.contains(local) else { return nil }
+        let hit = super.hitTest(point)
+        if hit is BarButton, dismissingDetails || detailsOpacity <= 0.01 { return nil }
+        return hit
+    }
 
     private struct Action {
         let title: String
@@ -107,9 +143,11 @@ final class TalkingBarView: NSView {
         var icon = ""
         var primary = false
         var enabled = true
+        var fixedWidth: CGFloat?
 
         @MainActor var width: CGFloat {
-            if title.isEmpty { return 32 }
+            if let fixedWidth { return fixedWidth }
+            if title.isEmpty { return 36 }
             return ceil((title as NSString).size(withAttributes: [.font: TalkingBarView.font(14, medium: primary)]).width)
                 + (icon.isEmpty ? 24 : 46)
         }
@@ -120,14 +158,13 @@ final class TalkingBarView: NSView {
         var message = CGRect.zero
         var wave: CGRect?
         var clock: CGRect?
-        var accent: NSColor?
+        var text = ""
         var actions: [(Action, CGRect)] = []
     }
 
-    private static let shadowInset: CGFloat = 12
-    private static let rowHeight: CGFloat = 56
+    private static let rowHeight: CGFloat = 54
     private static let padding: CGFloat = 12
-    private static let buttonHeight: CGFloat = 32
+    private static let buttonHeight: CGFloat = 34
 
     var messageAttributes: [NSAttributedString.Key: Any] {
         let paragraph = NSMutableParagraphStyle()
@@ -135,59 +172,54 @@ final class TalkingBarView: NSView {
         return [.font: Self.font(15), .foregroundColor: Self.text, .paragraphStyle: paragraph]
     }
 
+    private var displayedMessage: String {
+        microphoneWarning ? "No sound · " + shownMessage.dropFirst("No sound from ".count) : shownMessage
+    }
+
     func messageHeight(width: CGFloat) -> CGFloat {
-        guard !shownMessage.isEmpty else { return 0 }
-        return ceil((shownMessage as NSString).boundingRect(with: CGSize(width: max(1, width), height: 2000),
+        guard !displayedMessage.isEmpty else { return 0 }
+        return ceil((displayedMessage as NSString).boundingRect(with: CGSize(width: max(1, width), height: 2000),
                     options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: messageAttributes).height)
     }
 
     private var noticeActions: [Action] {
         if microphoneWarning {
-            return [Action(title: "Check microphone", name: "settings", primary: true),
+            return [Action(title: "Check mic", name: "settings", primary: true, fixedWidth: 104),
                     Action(title: "", name: "dismiss-mic", icon: "x")]
         }
-        return choices.enumerated().map { index, title in
+        let responses = choices.enumerated().map { index, title in
             Action(title: title, name: "choice\(index)", icon: title == "Copy" ? "check" : "", primary: index == 0)
         }
+        return responses + [Action(title: "", name: "dismiss", icon: "x")]
     }
 
-    var framed: Bool { !tucked && (controlsOpen || microphoneWarning || !shownMessage.isEmpty || !choices.isEmpty) }
+    var framed: Bool { !tucked && (controlsOpen || state == .needs || !shownMessage.isEmpty || !choices.isEmpty) }
 
     private func workshopLayout(width: CGFloat) -> WorkshopLayout? {
-        guard framed else {
-            return nil
-        }
-        let inset = Self.shadowInset, pad = Self.padding, row = Self.rowHeight
-        let left = inset + pad, right = width - left
-        var layout = WorkshopLayout(surface: CGRect(x: inset, y: inset, width: width - 2 * inset, height: row))
+        guard framed else { return nil }
+        let pad = Self.padding, row = Self.rowHeight, right = width - pad
+        var layout = WorkshopLayout(surface: CGRect(x: 0, y: 0, width: width, height: row), text: displayedMessage)
         if controlsOpen {
             let finish = Action(title: "Finish", name: "finish", icon: "check", primary: true, enabled: canFinish)
             let cancel = Action(title: "", name: "cancel", icon: "x", enabled: canCancel)
-            let settings = Action(title: "", name: "settings", icon: "overflow")
-            let detailHeight = messageHeight(width: right - left)
-            let addedHeight = detailHeight > 0 ? detailHeight + 12 : 0
-            let rowTop = inset + addedHeight
+            let detailHeight = messageHeight(width: width - 2 * pad)
+            let rowTop = detailHeight > 0 ? detailHeight + 12 : 0
             let y = rowTop + (row - Self.buttonHeight) / 2
-            var x = right
-            for action in [settings, cancel, finish] {
-                x -= action.width
-                layout.actions.insert((action, CGRect(x: x, y: y, width: action.width, height: Self.buttonHeight)), at: 0)
-                x -= 6
-            }
-            let clockX = min(left + 116, x - 51)
-            layout.clock = CGRect(x: clockX, y: rowTop, width: 50, height: row)
-            layout.wave = CGRect(x: left, y: rowTop, width: max(0, clockX - left - 4), height: row)
-            layout.message = CGRect(x: left, y: inset + 8, width: right - left, height: detailHeight)
-            layout.surface.size.height += addedHeight
+            let xScale = width / QuietInkMotion.controlsSize.width
+            layout.actions = [(finish, CGRect(x: 216 * xScale, y: y, width: 106 * xScale, height: Self.buttonHeight)),
+                              (cancel, CGRect(x: 334 * xScale, y: y, width: 36 * xScale, height: Self.buttonHeight))]
+            layout.clock = CGRect(x: 154 * xScale, y: rowTop, width: 46 * xScale, height: row)
+            layout.wave = CGRect(x: 23 * xScale, y: rowTop, width: 106 * xScale, height: row)
+            layout.message = CGRect(x: pad, y: 6, width: width - 2 * pad, height: detailHeight)
+            layout.surface.size.height += rowTop
             return layout
         }
 
         let actions = noticeActions
-        let accent = microphoneWarning ? Self.amber : choices.first == "Copy" || success ? Self.mint : nil
-        let textX = left + (accent == nil ? 0 : 48)
-        let actionsWidth = actions.map(\.width).reduce(0, +) + CGFloat(max(0, actions.count - 1)) * 8
-        let inlineTextWidth = right - textX - actionsWidth - (actions.isEmpty ? 0 : 14)
-        let inline = inlineTextWidth >= 120 || actions.isEmpty
+        let textX: CGFloat = 84
+        let actionsWidth = actions.map(\.width).reduce(0, +) + CGFloat(actions.count - 1) * 10
+        let inlineTextWidth = right - textX - actionsWidth - 14
+        let inline = inlineTextWidth >= 116
         let textWidth = max(1, inline ? inlineTextWidth : right - textX)
         let textHeight = messageHeight(width: textWidth)
         if inline {
@@ -198,47 +230,53 @@ final class TalkingBarView: NSView {
             for action in actions {
                 layout.actions.append((action, CGRect(x: x, y: midY - Self.buttonHeight / 2,
                                                       width: action.width, height: Self.buttonHeight)))
-                x += action.width + 8
+                x += action.width + 10
             }
         } else {
-            layout.message = CGRect(x: textX, y: inset + pad, width: textWidth, height: textHeight)
-            var x = left, y = layout.message.maxY + 10
+            layout.message = CGRect(x: textX, y: pad, width: textWidth, height: textHeight)
+            var x = pad, y = layout.message.maxY + 10
             for action in actions {
-                let actionWidth = min(action.width, right - left)
-                if x > left && x + actionWidth > right { x = left; y += Self.buttonHeight + 6 }
+                let actionWidth = min(action.width, right - pad)
+                if x > pad && x + actionWidth > right { x = pad; y += Self.buttonHeight + 6 }
                 layout.actions.append((action, CGRect(x: x, y: y, width: actionWidth, height: Self.buttonHeight)))
-                x += actionWidth + 8
+                x += actionWidth + 10
             }
-            layout.surface.size.height = y + Self.buttonHeight + pad - inset
+            layout.surface.size.height = y + Self.buttonHeight + pad
         }
-        if let accent {
-            layout.accent = accent
-            layout.wave = CGRect(x: left, y: layout.message.midY - 8, width: 34, height: 16)
-        }
+        layout.wave = CGRect(x: 22, y: layout.message.midY - 8, width: 44, height: 16)
         return layout
     }
 
     func desiredSize(maxWidth: CGFloat) -> CGSize {
-        let expanded = controlsOpen || microphoneWarning || !shownMessage.isEmpty || !choices.isEmpty
-        let timed = showTimer && (state == .resting || state == .listening)
-        var size = TrialBarPlacement.size(timer: timed, dragged: dragged, expanded: controlsOpen, tucked: tucked)
-        if state == .done { size.height = QuietInkMotion.completionHeight }
-        if expanded && !controlsOpen {
-            let messageWidth = ceil((shownMessage as NSString).size(withAttributes: messageAttributes).width)
-            let actionWidth = noticeActions.reduce(CGFloat(0)) { $0 + $1.width + 8 }
-            let accentWidth: CGFloat = microphoneWarning || choices.first == "Copy" || success ? 48 : 0
-            size.width = min(540, max(248, messageWidth + actionWidth + accentWidth + 64))
+        var size: CGSize
+        if tucked { size = CGSize(width: 12, height: 44) }
+        else if controlsOpen { size = QuietInkMotion.controlsSize }
+        else if framed {
+            let messageWidth = ceil((displayedMessage as NSString).size(withAttributes: messageAttributes).width)
+            let actionsWidth = noticeActions.reduce(CGFloat(0)) { $0 + $1.width + 10 }
+            let fitted = messageWidth + actionsWidth + 100
+            size = CGSize(width: min(540, max(QuietInkMotion.noticeSize.width, fitted)), height: Self.rowHeight)
+        } else {
+            switch state {
+            case .resting: size = QuietInkMotion.restingSize
+            case .writing, .done: size = QuietInkMotion.finishingSize
+            default: size = QuietInkMotion.talkingSize
+            }
         }
         size.width = min(maxWidth, size.width)
-        if let layout = workshopLayout(width: size.width) {
-            size.height = layout.surface.maxY + Self.shadowInset
-        }
+        if let layout = workshopLayout(width: size.width) { size.height = layout.surface.height }
         return size
     }
 
-    func rebuildControls() {
+    func clearDetails() {
         buttons.forEach { $0.removeFromSuperview() }
         buttons.removeAll()
+        workshop = nil
+        needsDisplay = true
+    }
+
+    func rebuildControls() {
+        clearDetails()
         workshop = workshopLayout(width: bounds.width)
         for (action, frame) in workshop?.actions ?? [] {
             let button = BarButton(frame: frame)
@@ -246,22 +284,28 @@ final class TalkingBarView: NSView {
             button.icon = action.icon
             button.primary = action.primary
             button.isEnabled = action.enabled
-            button.run = { [weak self] in self?.onAction(action.name) }
-            let label = action.title.isEmpty
-                ? (action.name == "dismiss-mic" ? "Dismiss microphone warning" : action.name.capitalized)
-                : action.title
+            button.alphaValue = detailsOpacity
+            button.run = { [weak self] in
+                guard let self, !self.dismissingDetails, self.detailsOpacity > 0.01 else { return }
+                self.onAction(action.name)
+            }
+            let label = action.name == "dismiss-mic" ? "Dismiss microphone warning"
+                : action.title == "Check mic" ? "Check microphone"
+                : action.title.isEmpty ? action.name.capitalized : action.title
             button.setAccessibilityLabel(label)
             button.toolTip = label
             addSubview(button)
             buttons.append(button)
         }
+        updateAccessibility()
+    }
+
+    func updateAccessibility() {
         setAccessibilityElement(true)
         setAccessibilityRole(menuOpen || !choices.isEmpty || state == .message || state == .needs ? .group : .button)
-        setAccessibilityLabel(tucked ? "Reveal Voice" : recordingActive ? "Recording. Show Finish, Cancel and Settings" : state == .resting ? "Start dictation" : state.rawValue.capitalized)
-        let accessibleMessage = message
-        setAccessibilityValue(accessibleMessage.isEmpty ? (showTimer ? "\(seconds) seconds" : "") : accessibleMessage)
-        toolTip = hasRecordingControls ? (message.isEmpty ? "Click for Finish, Cancel and Settings." : message + " Click for details and controls.") : nil
-        needsDisplay = true
+        setAccessibilityLabel(tucked ? "Reveal Voice" : recordingActive ? "Recording. Show Finish and Cancel" : state == .resting ? "Start dictation" : state.rawValue.capitalized)
+        setAccessibilityValue(message.isEmpty ? (showTimer ? "\(seconds) seconds" : "") : message)
+        toolTip = hasRecordingControls ? (message.isEmpty ? "Click for Finish and Cancel. Right-click for more options." : message + " Click for details and controls.") : nil
     }
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
@@ -275,20 +319,15 @@ final class TalkingBarView: NSView {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         trackingAreas.forEach(removeTrackingArea)
-        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
     }
     override func resetCursorRects() {
-        addCursorRect(CGRect(x: 0, y: bounds.height - railHeight, width: max(0, bounds.width - (state == .done ? 0 : 40)), height: railHeight), cursor: .openHand)
-    }
-    override func mouseMoved(with event: NSEvent) {
-        hoverGrip = CGRect(x: 8, y: bounds.height - railHeight, width: 20, height: railHeight).contains(convert(event.locationInWindow, from: nil))
-        needsDisplay = true
+        addCursorRect(bounds, cursor: .openHand)
     }
     override func mouseEntered(with event: NSEvent) {
         if tucked { onReveal(true) }
     }
     override func mouseExited(with event: NSEvent) {
-        hoverGrip = false; needsDisplay = true
         if dragStart == nil && state == .resting { onReveal(false) }
     }
     override func rightMouseDown(with event: NSEvent) {
@@ -316,29 +355,37 @@ final class TalkingBarView: NSView {
     }
     // Native events and passive checks use the same click/drag classifier.
     func beginPointer(at point: CGPoint, local: CGPoint) {
-        dragStart = point; dragOrigin = window?.frame.origin ?? .zero; dragSize = window?.frame.size ?? bounds.size; moved = false
+        dragStart = (point, dragAnchor(window?.frame ?? bounds))
+        moved = false
         pointerWasTucked = tucked
-        gripPressed = CGRect(x: 8, y: bounds.height - railHeight, width: 24, height: railHeight).contains(local)
     }
     override func mouseDragged(with event: NSEvent) {
         movePointer(to: NSEvent.mouseLocation)
     }
     func movePointer(to now: CGPoint) {
         guard let start = dragStart else { return }
-        let dx = now.x - start.x, dy = now.y - start.y
+        let dx = now.x - start.pointer.x, dy = now.y - start.pointer.y
         if abs(dx) + abs(dy) > 3 { moved = true }
         if moved {
             NSCursor.closedHand.set()
-            let size = window?.frame.size ?? dragSize
-            onDrag(CGPoint(x: dragOrigin.x + dx + (dragSize.width - size.width) / 2,
-                           y: dragOrigin.y + dy + (dragSize.height - size.height) / 2), false)
+            // The compact anchor stays fixed as a reference even if the panel changes size.
+            dragDestination = CGPoint(x: start.anchor.x + dx, y: start.anchor.y + dy)
+            onDrag(dragDestination, false)
         }
+    }
+    func resetPointerGesture() {
+        guard dragStart != nil else { return }
+        dragStart = nil
+        moved = false
+        pointerWasTucked = false
+        dragDestination = .zero
+        NSCursor.openHand.set()
     }
     override func mouseUp(with event: NSEvent) { endPointer() }
     func endPointer() {
         guard dragStart != nil else { return }
         dragStart = nil
-        if moved { onDrag(window?.frame.origin ?? dragOrigin, true) }
+        if moved { onDrag(dragDestination, true) }
         else if pointerWasTucked { onAction("reveal") }
         else if hasRecordingControls { onAction("options") }
         else if state == .resting { onAction("start") }
@@ -360,167 +407,127 @@ final class TalkingBarView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        // Clear previously painted pixels when a full notice contracts into the transparent mark.
-        (previewBackdrop ?? .clear).setFill()
+        NSColor.clear.setFill()
         bounds.fill(using: .copy)
         NSGraphicsContext.current?.compositingOperation = .sourceOver
         guard let cg = NSGraphicsContext.current?.cgContext else { return }
+
+        let done = state == .done ? QuietInkMotion.doneAppearance(age: stateAge, reducedMotion: reducedMotion) : nil
+        let amberRim = state == .needs || state == .message || (dismissingDetails && workshop?.clock == nil)
+        let outline = capsulePath
+        cg.saveGState()
+        defer { cg.restoreGState() }
+        cg.addPath(outline)
+        cg.clip()
+        cg.setFillColor(Self.surface.cgColor)
+        cg.fill(bounds)
+        if let done {
+            cg.setFillColor(Self.mint.withAlphaComponent(0.19 * done.mint).cgColor)
+            cg.fill(bounds)
+        }
+
+        // A centred stroke clipped by the outline leaves one physical pixel on the inside.
+        cg.setLineWidth(2 / max(1, abs(cg.ctm.a)))
+        cg.setStrokeColor(NSColor.white.withAlphaComponent(0.10 * (1 - (done?.mint ?? 0))).cgColor)
+        cg.addPath(outline)
+        cg.strokePath()
+        if amberRim || done != nil {
+            let accent = amberRim ? Self.amber.withAlphaComponent(0.36) : Self.mint.withAlphaComponent(0.56 * (done?.mint ?? 0))
+            cg.setStrokeColor(accent.cgColor)
+            cg.addPath(outline)
+            cg.strokePath()
+        }
+
         if tucked {
             Self.body.setFill()
-            NSBezierPath(roundedRect: CGRect(x: 4, y: (bounds.height - 18) / 2, width: 3, height: 18),
+            NSBezierPath(roundedRect: CGRect(x: 4.5, y: bounds.midY - 9, width: 3, height: 18),
                          xRadius: 1.5, yRadius: 1.5).fill()
             return
         }
-        if let workshop {
-            drawWorkshop(workshop.surface, in: cg)
-            if !shownMessage.isEmpty {
-                (shownMessage as NSString).draw(with: workshop.message,
+        if let done { drawDone(done, in: cg) }
+        else { drawMark(in: cg) }
+
+        if let workshop, detailsOpacity > 0 {
+            cg.saveGState()
+            cg.setAlpha(detailsOpacity)
+            if !workshop.text.isEmpty {
+                (workshop.text as NSString).draw(with: workshop.message,
                     options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: messageAttributes)
             }
-            if let wave = workshop.wave {
-                if let accent = workshop.accent {
-                    drawFilament(at: CGPoint(x: wave.midX, y: wave.midY), width: wave.width, ink: accent, in: cg)
-                } else {
-                    drawMark(at: CGPoint(x: wave.midX, y: wave.midY), scale: min(1, wave.width / 108), in: cg)
-                }
-            }
             if let clock = workshop.clock {
-                drawClock(at: CGPoint(x: clock.minX, y: clock.midY))
-                cg.setFillColor(NSColor.white.withAlphaComponent(0.08).cgColor)
+                drawClock(at: CGPoint(x: clock.minX, y: clock.midY), size: 14)
+                cg.setFillColor(NSColor.white.withAlphaComponent(0.09).cgColor)
                 cg.fill(CGRect(x: clock.maxX, y: clock.midY - 12, width: 1, height: 24))
             }
-        } else {
-            let timed = showTimer && (state == .resting || state == .listening)
-            let center = CGPoint(x: bounds.midX - (timed ? 24 : 0), y: bounds.midY)
-            drawMark(at: center, scale: 1, in: cg)
-            if timed { drawClock(at: CGPoint(x: center.x + 58, y: center.y), unframed: true) }
+            cg.restoreGState()
+        } else if showTimer && !controlsOpen && (state == .resting || state == .listening) {
+            drawClock(at: CGPoint(x: bounds.maxX - 29, y: bounds.maxY - 7), size: 9)
         }
     }
 
-    private func drawWorkshop(_ rect: CGRect, in cg: CGContext) {
-        let outline = CGPath(roundedRect: rect, cornerWidth: 3, cornerHeight: 3, transform: nil)
-        cg.saveGState()
-        cg.setShadow(offset: CGSize(width: 0, height: -3), blur: 9,
-                     color: NSColor.black.withAlphaComponent(0.52).cgColor)
-        cg.setFillColor(Self.surface.cgColor)
-        cg.addPath(outline)
-        cg.fillPath()
-        cg.restoreGState()
-
-        cg.saveGState()
-        cg.addPath(outline)
-        cg.clip()
-        if let gradient = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB),
-            colors: [Self.color(0x1C1E26).cgColor, Self.surface.cgColor] as CFArray, locations: nil) {
-            cg.drawLinearGradient(gradient, start: CGPoint(x: rect.midX, y: rect.minY),
-                                  end: CGPoint(x: rect.midX, y: rect.maxY), options: [])
-        }
-        cg.setStrokeColor(NSColor.white.withAlphaComponent(0.06).cgColor)
-        cg.setLineWidth(2)
-        cg.addPath(outline)
-        cg.strokePath()
-        cg.setFillColor(NSColor.white.withAlphaComponent(0.11).cgColor)
-        cg.fill(CGRect(x: rect.minX + 3, y: rect.minY + 1, width: rect.width - 6, height: 0.5))
-        cg.restoreGState()
-    }
-
-    private func drawClock(at point: CGPoint, unframed: Bool = false) {
+    private func drawClock(at point: CGPoint, size: CGFloat) {
         let clock = "\(seconds / 60):\(String(format: "%02d", seconds % 60))"
-        var attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 14, weight: .medium),
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: size, weight: .medium),
             .foregroundColor: Self.text.withAlphaComponent(0.86)
         ]
         let origin = CGPoint(x: point.x, y: point.y - (clock as NSString).size(withAttributes: attrs).height / 2)
-        if unframed {
-            let shadow = NSShadow()
-            shadow.shadowColor = NSColor.black.withAlphaComponent(0.9)
-            shadow.shadowBlurRadius = 2
-            shadow.shadowOffset = .zero
-            attrs[.shadow] = shadow
-            (clock as NSString).draw(at: origin, withAttributes: attrs)
-        }
         (clock as NSString).draw(at: origin, withAttributes: attrs)
     }
 
-    private func drawMark(at center: CGPoint, scale: CGFloat, in cg: CGContext) {
-        guard scale > 0 else { return }
+    private func drawDone(_ appearance: QuietInkMotion.DoneAppearance, in cg: CGContext) {
+        guard appearance.mint > 0 else { return }
+        cg.saveGState()
+        cg.translateBy(x: bounds.midX, y: bounds.midY)
+        cg.scaleBy(x: appearance.checkScale, y: appearance.checkScale)
+        let size: CGFloat = 14.5
+        cg.setLineWidth(2.15)
+        cg.setLineCap(.round)
+        cg.setLineJoin(.round)
+        cg.setStrokeColor(Self.mint.withAlphaComponent(appearance.mint).cgColor)
+        cg.addLines(between: [CGPoint(x: -0.38 * size, y: 0.04 * size),
+                              CGPoint(x: -0.10 * size, y: 0.34 * size),
+                              CGPoint(x: 0.42 * size, y: -0.30 * size)])
+        cg.strokePath()
+        cg.restoreGState()
+    }
+
+    private func drawMark(in cg: CGContext) {
+        let outgoingNotice = dismissingDetails && workshop?.clock == nil ? workshop?.wave : nil
+        let center = outgoingNotice.map { CGPoint(x: $0.midX, y: $0.midY) } ?? waveCenter
         cg.saveGState()
         defer { cg.restoreGState() }
         cg.translateBy(x: center.x, y: center.y)
-        cg.scaleBy(x: scale, y: scale)
         switch state {
-        case .resting:
-            drawFilament(at: .zero, width: QuietInkMotion.restingWidth,
-                         ink: indicatorColour.withAlphaComponent(0.72), in: cg)
+        case .resting, .listening:
+            if outgoingNotice != nil {
+                drawFilament(width: 44, ink: Self.amber.withAlphaComponent(0.88), in: cg)
+                return
+            }
+            let resting = state == .resting
+            let count = indicatorShape == .strokes ? 3 : indicatorShape == .thread ? 2 : 1
+            for index in (0..<count).reversed() {
+                let points = VoiceIndicator.points(shape: indicatorShape, stroke: index, level: smooth, phase: phase,
+                                                   reducedMotion: reducedMotion, resting: resting)
+                let opacity: CGFloat = (resting ? 0.82 : 1) * (index == 1 && indicatorShape == .thread ? 0.64 : 1)
+                let width: CGFloat = resting ? 2 : indicatorShape == .thread ? 2.15 : 3.25
+                drawSilk(points, ink: displayInk.withAlphaComponent(opacity), endWidth: 1.05, middleWidth: width, in: cg)
+            }
         case .writing:
-            let settled = QuietInkMotion.settled(at: stateAge, reducedMotion: reducedMotion)
-            if settled < 1 {
-                drawListeningWave(flatten: settled, in: cg)
-            }
-            let filamentOpacity = indicatorShape == .ribbon && settled < 1 ? 0 : settled
-            if filamentOpacity > 0 {
-                drawFilament(at: .zero, width: QuietInkMotion.filamentWidth,
-                             ink: indicatorColour.withAlphaComponent(filamentOpacity), in: cg)
-            }
-            if let bead = QuietInkMotion.bead(at: stateAge, reducedMotion: reducedMotion) {
-                let x = (bead - 0.5) * QuietInkMotion.filamentWidth
-                let opacity = min(1, 12 * min(bead, 1 - bead))
-                cg.saveGState()
-                cg.clip(to: CGRect(x: -48, y: -4, width: 96, height: 8))
-                bloom(at: CGPoint(x: x, y: 0), radius: 5, ink: .white, opacity: opacity * 0.55, in: cg)
-                cg.setFillColor(NSColor.white.withAlphaComponent(opacity * 0.87).cgColor)
-                cg.fillEllipse(in: CGRect(x: x - 2.4, y: -0.8, width: 4.8, height: 1.6))
-                cg.restoreGState()
-            }
-        case .done:
-            let motion = QuietInkMotion.completion(at: stateAge, handsFree: handsFreeDone, reducedMotion: reducedMotion)
-            drawFilament(at: .zero, width: motion.filamentWidth, ink: indicatorColour, in: cg)
-            if motion.dropRadius > 0 {
-                bloom(at: .zero, radius: 24, ink: Self.mint, opacity: motion.opacity * 0.36, in: cg)
-                cg.setFillColor(Self.mint.withAlphaComponent(motion.opacity).cgColor)
-                let r = motion.dropRadius
-                cg.fillEllipse(in: CGRect(x: -r, y: -r, width: 2 * r, height: 2 * r))
-            }
-            for ring in motion.ripples {
-                cg.setStrokeColor(Self.mint.withAlphaComponent(ring.opacity * motion.opacity).cgColor)
-                cg.setLineWidth(ring.width)
-                let r = ring.radius
-                cg.strokeEllipse(in: CGRect(x: -r, y: -r, width: 2 * r, height: 2 * r))
-            }
-        case .listening:
-            drawListeningWave(flatten: 0, in: cg)
-        case .needs:
-            drawFilament(at: .zero, width: 44, ink: Self.amber, in: cg)
-        case .message:
-            break
+            let scan = QuietInkMotion.scanPosition(age: stateAge, reducedMotion: reducedMotion)
+            drawFilament(width: outgoingNotice == nil ? 96 : 44, ink: Self.color(0xA8AFBD).withAlphaComponent(0.56), scan: scan, in: cg)
+        case .needs, .message:
+            drawFilament(width: 44, ink: Self.amber.withAlphaComponent(0.88), in: cg)
+        case .done: break
         }
     }
 
-    private func drawListeningWave(flatten: CGFloat, in cg: CGContext) {
-        let count = indicatorShape == .strokes ? 3 : indicatorShape == .thread ? 2 : 1
-        for index in 0..<count {
-            let points = VoiceIndicator.points(shape: indicatorShape, stroke: index, level: smooth, phase: phase,
-                                               reducedMotion: reducedMotion).map {
-                CGPoint(x: ($0.x - 58) * (1 - 0.04 * flatten), y: ($0.y - 20) * (1 - flatten))
-            }
-            if indicatorShape == .ribbon {
-                drawSilk(points, ink: indicatorColour, endWidth: 1.2, middleWidth: 3.6 - 1.5 * flatten, in: cg)
-            } else {
-                let alpha: CGFloat = index == 1 && indicatorShape == .thread ? 0.72 : 1
-                let width: CGFloat = indicatorShape == .strokes ? 3.0 : 1.7
-                drawSilk(points, ink: indicatorColour.withAlphaComponent(alpha * (1 - flatten)),
-                         endWidth: width * 0.7, middleWidth: width, in: cg)
-            }
-        }
+    private func drawFilament(width: CGFloat, ink: NSColor, scan: CGFloat? = nil, in cg: CGContext) {
+        let points = (0...16).map { CGPoint(x: (CGFloat($0) / 16 - 0.5) * width, y: 0) }
+        drawSilk(points, ink: ink, endWidth: 1.05, middleWidth: 2.15, scan: scan, in: cg)
     }
 
-    private func drawFilament(at center: CGPoint, width: CGFloat, ink: NSColor, in cg: CGContext) {
-        guard width > 0.1 else { return }
-        let points = (0...16).map { CGPoint(x: center.x + (CGFloat($0) / 16 - 0.5) * width, y: center.y) }
-        drawSilk(points, ink: ink, endWidth: 1.1, middleWidth: 2.1, in: cg)
-    }
-
-    private func drawSilk(_ points: [CGPoint], ink: NSColor, endWidth: CGFloat, middleWidth: CGFloat, in cg: CGContext) {
+    private func drawSilk(_ points: [CGPoint], ink: NSColor, endWidth: CGFloat, middleWidth: CGFloat, scan: CGFloat? = nil, in cg: CGContext) {
         // Offset the sampled centreline along its normals to make one smooth, filled ribbon.
         var upper: [CGPoint] = [], lower: [CGPoint] = []
         for i in points.indices {
@@ -536,25 +543,25 @@ final class TalkingBarView: NSView {
         let path = CGMutablePath()
         path.addLines(between: upper + lower.reversed())
         path.closeSubpath()
-        cg.saveGState()
-        cg.setStrokeColor(NSColor.black.withAlphaComponent(0.38 * ink.alphaComponent).cgColor)
-        cg.setLineWidth(1.1)
-        cg.setLineJoin(.round)
-        cg.addPath(path)
-        cg.strokePath()
-        cg.setShadow(offset: .zero, blur: 4, color: ink.withAlphaComponent(0.45 * ink.alphaComponent).cgColor)
         cg.setFillColor(ink.cgColor)
         cg.addPath(path)
         cg.fillPath()
-        cg.restoreGState()
+        if let scan {
+            let alabaster = Self.color(0xFAFAFC)
+            let clear = alabaster.withAlphaComponent(0).cgColor
+            let position = (scan - 0.5) * path.boundingBox.width
+            if let gradient = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB),
+                colors: [clear, alabaster.cgColor, clear] as CFArray, locations: [0, 0.5, 1]) {
+                cg.saveGState()
+                cg.addPath(path)
+                cg.clip()
+                cg.drawLinearGradient(gradient, start: CGPoint(x: position - 32, y: 0),
+                                      end: CGPoint(x: position + 32, y: 0), options: [])
+                cg.restoreGState()
+            }
+        }
     }
 
-    private func bloom(at center: CGPoint, radius: CGFloat, ink: NSColor, opacity: CGFloat, in cg: CGContext) {
-        guard let gradient = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB),
-            colors: [ink.withAlphaComponent(opacity).cgColor, ink.withAlphaComponent(0).cgColor] as CFArray,
-            locations: nil) else { return }
-        cg.drawRadialGradient(gradient, startCenter: center, startRadius: 0, endCenter: center, endRadius: radius, options: [])
-    }
 }
 
 @MainActor
@@ -592,7 +599,7 @@ private final class BarButton: NSButton {
             background.setFill()
             shape.fill()
         }
-        let ink = (primary ? TalkingBarView.color(0x0B0C0F) : TalkingBarView.body)
+        let ink = (primary ? TalkingBarView.color(0x0A0B0E) : TalkingBarView.body)
             .withAlphaComponent(isEnabled || primary ? 1 : 0.35)
         let font = TalkingBarView.font(14, medium: primary)
         let paragraph = NSMutableParagraphStyle()
@@ -630,12 +637,6 @@ private final class BarButton: NSButton {
             path.line(to: CGPoint(x: x + 4, y: y + 4))
             path.move(to: CGPoint(x: x + 4, y: y - 4))
             path.line(to: CGPoint(x: x - 4, y: y + 4))
-        case "overflow":
-            ink.setFill()
-            for offset in [-4.0, 0, 4] {
-                NSBezierPath(ovalIn: CGRect(x: x + offset - 1, y: y - 1, width: 2, height: 2)).fill()
-            }
-            return
         default:
             return
         }

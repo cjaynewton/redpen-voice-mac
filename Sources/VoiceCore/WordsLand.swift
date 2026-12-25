@@ -64,6 +64,11 @@ public enum WordsLand {
 
     public static let checkNote = "Check the box before adding missing words."
 
+    /// A held Enter can stop the insertion without a recording taking over its bar.
+    public static func settlesEarlyEnter(ownsBar: Bool, enterSent: Bool, cancelled: Bool) -> Bool {
+        ownsBar && enterSent && !cancelled
+    }
+
     /// Paste last contains the entire dictation. Offer it only when the whole dictation is missing.
     public static func recoveryNote(leftNothing: Bool, whole: Bool, copiedRemainder: Bool = false) -> String {
         guard leftNothing else { return checkNote }

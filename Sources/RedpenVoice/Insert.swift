@@ -237,7 +237,8 @@ enum Insert {
     private(set) static var finishUncertain = false
 
     @MainActor static func finishingText(_ words: String, joining: Int? = nil,
-                                         while still: @escaping () -> Bool, retried: Bool = false) async -> Bool {
+                                         while still: @escaping () -> Bool,
+                                         retryFrom: (element: AXUIElement, before: String)? = nil) async -> Bool {
         finishVerified = false
         finishUncertain = false
         finishLeftNothing = false
@@ -293,13 +294,42 @@ enum Insert {
             range = FinishInBox.caretPastSelection(found)
             Log.note("finish typing: text was selected, the words go in after the selection")
         }
+        // The first box may receive delayed keys even after both unchanged reads.
+        // Check it up to the post, never after (the paste itself changes it).
+        var lateChange = false
+        func readyToRetry() -> Bool {
+            guard let retryFrom else { return true }
+            guard let original = value(retryFrom.element), FinishInBox.exact(original, retryFrom.before) else {
+                lateChange = true
+                return false
+            }
+            guard !lateChange, let before, let range, range.length == 0,
+                  let actual = value(element), FinishInBox.exact(before, actual),
+                  selectedRange(element) == range else { return false }
+            return sameTarget() && quiet()
+        }
         func pasteEnding() async -> Bool {
             let result = await paste(words, shape: joining == nil ? .whole : .append,
-                                     while: { sameTarget() && quiet() })
-            finishLeftNothing = !result.posted
+                                     beforePost: readyToRetry, while: { sameTarget() && quiet() })
+            // Paste can refuse before reaching its post check (busy clipboard or changed focus).
+            if !result.posted, retryFrom != nil { _ = readyToRetry() }
+            finishLeftNothing = !result.posted && !lateChange
             finishVerified = result.landed
-            finishUncertain = result.posted && !result.landed
+            finishUncertain = lateChange || (result.posted && !result.landed)
             return result.landed
+        }
+        // A second burst of 20-unit events can leave a prefix when another click
+        // interrupts it. Only retry a multi-event whole ending as one guarded paste.
+        if retryFrom != nil, joining == nil, words.utf16.count > 20 {
+            try? await Task.sleep(for: .milliseconds(Int(FinishInBox.mouseSettle * 1000)))
+            guard !Task.isCancelled, readyToRetry() else {
+                finishLeftNothing = !lateChange
+                finishUncertain = lateChange
+                Log.note("finish typing: retry stopped before paste, original changed or unreadable \(lateChange)")
+                return false
+            }
+            Log.note("finish typing: stable retry, one whole paste")
+            return await pasteEnding()
         }
         // Submit the entire multiline string in one paste. Some editors handle a newline
         // in a Unicode key event as a send even though the event has no Return key code.
@@ -368,9 +398,9 @@ enum Insert {
         }
         // Your click or key stopped it, or the cursor moved, before any word arrived: once more where the cursor is.
         guard still(), FinishInBox.mayRetryAfterStop(before: before, first: first, settled: settled,
-                                                    partArrived: observedInsertion, retried: retried) else { return false }
+                                                    partArrived: observedInsertion, retried: retryFrom != nil) else { return false }
         Log.note("finish typing: stopped before any word arrived, trying once more where the cursor is")
-        return await finishingText(words, joining: joining, while: still, retried: true)
+        return await finishingText(words, joining: joining, while: still, retryFrom: (element, before))
     }
 
     /// After a finishing attempt that returned false: none of its words reached a box. It was refused before typing,
@@ -411,7 +441,8 @@ enum Insert {
     /// Wait for shortcut keys to come up, post an isolated Command-V, then watch the original box.
     /// Restore the clipboard only after visible AX evidence. On failure the words stay for a manual paste.
     @MainActor
-    static func paste(_ text: String, triggerKey: CGKeyCode? = nil, shape: PasteShape = .exact, while still: () -> Bool = { true }) async -> PasteResult {
+    static func paste(_ text: String, triggerKey: CGKeyCode? = nil, shape: PasteShape = .exact,
+                      beforePost: () -> Bool = { true }, while still: () -> Bool = { true }) async -> PasteResult {
         guard still(), !text.isEmpty, !pasteBusy else { return PasteResult(landed: false, copied: false) }
         pasteInFlight = true
         defer { pasteInFlight = false; pasteQuietUntil = DispatchTime.now() + 1.5 }
@@ -458,6 +489,7 @@ enum Insert {
                                         landed: check.landed)
             switch decision {
             case .post:
+                guard beforePost(), clipboard.ownsClipboard else { return failed("retry target or clipboard changed") }
                 guard let pair = VoiceEvents.keyboardPair(key: vKey, flags: .maskCommand) else {
                     return failed("could not construct Command-V")
                 }

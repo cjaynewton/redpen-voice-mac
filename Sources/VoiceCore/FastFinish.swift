@@ -1,12 +1,14 @@
 import Foundation
 
-/// The speech span excludes quiet pre-roll and release padding, but includes pauses between words.
-/// Keeping pauses makes the short-talk limit conservative, rather than counting voiced frames alone.
+/// The fast engine can finish short talks or short unchecked endings. Earlier pieces stay with Whisper.
 public enum FastFinish {
-    public static let limit = 20.0
-    public static func usesFast(enabled: Bool, available: Bool, speechSeconds: Double) -> Bool {
-        enabled && available && speechSeconds.isFinite && speechSeconds > 0 && speechSeconds <= limit
+    public static let limit = 8
+    public static func usesFast(enabled: Bool, available: Bool, uncheckedSamples: Int, speechSeconds: Double) -> Bool {
+        enabled && available && uncheckedSamples > 0 && speechSeconds.isFinite && speechSeconds > 0
+            && (speechSeconds <= 20 || uncheckedSamples <= limit * Chunker.rate)
     }
+
+    /// Excludes quiet pre-roll and release padding but includes pauses between words.
     public static func speechSeconds(_ audio: [Float]) -> Double {
         guard !audio.isEmpty else { return 0 }
         let frame = 480

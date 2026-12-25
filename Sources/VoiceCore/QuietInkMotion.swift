@@ -4,9 +4,50 @@ import CoreGraphics
 /// Timing and geometry shared by the native HUD and its deterministic checks.
 public enum QuietInkMotion {
     public static let frameInterval = 1.0 / 60
+    public static let visibilityDuration = 0.12
+    public static let restingSize = CGSize(width: 118, height: 22)
+    public static let talkingSize = CGSize(width: 152, height: 46)
+    public static let finishingSize = CGSize(width: 132, height: 34)
+    public static let controlsSize = CGSize(width: 382, height: 54)
+    public static let noticeSize = CGSize(width: 404, height: 54)
+
+    public static let detailsFadeDuration = 0.08
+    public static let doneEntrance = 0.065
+    public static let doneFadeStart = 0.19
+    public static let doneDuration = 0.34
+    public static let doneRestDelay = 0.06
+
+    public struct DoneAppearance {
+        public let mint: CGFloat
+        public let checkScale: CGFloat
+        public let opacity: CGFloat
+    }
+
+    public static func doneAppearance(age: Double, reducedMotion: Bool) -> DoneAppearance {
+        let mint = reducedMotion ? 1 : easeOut(age / doneEntrance)
+        let fade = (age - doneFadeStart) / (doneDuration - doneFadeStart)
+        let opacity = age >= doneDuration ? 0 : reducedMotion ? 1 : 1 - eased(fade)
+        return DoneAppearance(mint: mint, checkScale: 0.8 + 0.2 * mint, opacity: opacity)
+    }
+
+    public static func scanPosition(age: Double, reducedMotion: Bool) -> CGFloat? {
+        guard !reducedMotion else { return nil }
+        return 0.5 - 0.44 * cos(max(0, age) * 3.5 + 0.35)
+    }
+
+    public static func easeOut(_ progress: Double) -> CGFloat {
+        CGFloat(1 - pow(1 - unit(progress), 3))
+    }
+
+    public static func eased(_ progress: Double) -> CGFloat { CGFloat(smooth(progress)) }
     public static let restingWidth: CGFloat = 88
     public static let filamentWidth: CGFloat = 96
     public static let completionHeight: CGFloat = 72
+
+    public static func listeningLevel(_ current: CGFloat, toward target: CGFloat, elapsed: Double) -> CGFloat {
+        let response = target > current ? 0.028 : 0.165
+        return current + (target - current) * CGFloat(1 - exp(-elapsed / response))
+    }
 
     public static func completionDuration(handsFree: Bool) -> Double {
         handsFree ? 0.95 : 0.70

@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import VoiceCore
 
 /// Show the actual native drawing before asking someone to choose its name.
 /// Input here is synthetic. The settings preview never starts the microphone or HUD.
@@ -13,14 +14,14 @@ struct IndicatorShapeChoices: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Choose a shape").font(.system(size: 14, weight: .medium)).foregroundStyle(Ink.text)
             TimelineView(.animation(minimumInterval: 1.0 / 15, paused: reduceMotion || activeState != .key)) { context in
-                HStack(spacing: 16) {
+                HStack(spacing: 8) {
                     ForEach(VoiceIndicator.Shape.allCases, id: \.rawValue) { shape in
                         Button { selection = shape.rawValue } label: {
                             VStack(spacing: 9) {
                                 IndicatorSettingsDrawing(shape: shape, colour: colour,
                                     phase: context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 60),
                                     reducedMotion: reduceMotion)
-                                    .frame(width: 116, height: 40)
+                                    .frame(width: QuietInkMotion.talkingSize.width, height: QuietInkMotion.talkingSize.height)
                                     .allowsHitTesting(false).accessibilityHidden(true)
                                 Text(shape.title).font(.system(size: 13, weight: selection == shape.rawValue ? .semibold : .regular))
                                     .foregroundStyle(selection == shape.rawValue ? Ink.text : Ink.mid)
@@ -46,7 +47,7 @@ private struct IndicatorSettingsDrawing: NSViewRepresentable {
     let reducedMotion: Bool
 
     func makeNSView(context: Context) -> TalkingBarView {
-        let view = TalkingBarView(frame: CGRect(x: 0, y: 0, width: 116, height: 40))
+        let view = TalkingBarView(frame: CGRect(origin: .zero, size: QuietInkMotion.talkingSize))
         view.state = .listening
         view.setAccessibilityElement(false)
         return view
@@ -55,7 +56,6 @@ private struct IndicatorSettingsDrawing: NSViewRepresentable {
     func updateNSView(_ view: TalkingBarView, context: Context) {
         view.indicatorShape = shape
         view.indicatorColour = VoiceIndicator.colour(colour)
-        view.previewBackdrop = Ink.color(.paper)
         view.reducedMotion = reducedMotion
         view.phase = phase
         view.smooth = reducedMotion ? 0.4 : max(0, sin(phase * 1.8)) * (0.3 + 0.4 * abs(sin(phase * 6.2)))

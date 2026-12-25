@@ -36,6 +36,35 @@ enum DictationQuit {
     }
 }
 
+/// Finished dictations save in delivery order, independently of the edit queue and talk-key gate.
+@MainActor
+final class EndingBookkeeping {
+    private var tail: Task<Void, Never>?
+    private var count = 0
+    var pending: Bool { count > 0 }
+
+    @discardableResult
+    func enqueue(after enter: DispatchTime? = nil, _ work: @escaping @MainActor () async -> Void,
+                 onFinished: @escaping @MainActor () -> Void) -> Task<Void, Never> {
+        let previous = tail
+        count += 1
+        let task = Task(priority: .utility) {
+            await previous?.value
+            if let enter, enter > .now() {
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.main.asyncAfter(deadline: enter) { continuation.resume() }
+                }
+            }
+            await work()
+            count -= 1
+            if count == 0 { tail = nil }
+            onFinished()
+        }
+        tail = task
+        return task
+    }
+}
+
 /// Redpen Voice: hold a key, talk, let go, and the words land where the cursor is. Apple's on-device engine, raw by
 /// default, everything kept on this Mac.
 @MainActor
@@ -61,7 +90,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return recorder
     }()
     private let engine = Transcriber()
-    private let hud = HUD()
+    private let hud: HUD
+
+    init(hud: HUD) {
+        self.hud = hud
+        super.init()
+    }
     private let history = History(url: Config.historyURL, onArchiveFailure: {
         Log.note("history: archive failed, overflow=\($0)")
     })
@@ -76,6 +110,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var reportWindow: SendReportWindow?
     /// The last dictation, in memory, for Paste last when nothing is kept on disk (D-825).
     private var lastSaid: Entry?
+    private var pendingLastSaid: Entry?
+    private let endingBookkeeping = EndingBookkeeping()
+    private var historyClearRevision = 0
+    private var statsResetRevision = 0
     private var settings: SettingsWindow?
     private var session: Transcriber.Session?
     /// Keep live meeting work waiting through insertion too, after the engine's own lease has ended.
@@ -258,6 +296,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if s == .ready {
                 self?.warmMic()
                 if self?.restarted == true { self?.restarted = false; self?.hud.flash("Restarted, ready", ok: true, for: 2.5) }
+                else if self?.loadingShown == true { self?.hud.flash("Redpen is ready", ok: true, for: 2.5) }
+                self?.loadingShown = false
+            } else if s != .checking, self?.loadingShown == true {
+                self?.loadingShown = false
+                self?.flashNotReady()
             }
         }
         // `--draft-replace-test out.txt` checks draft replacement in the app in front: with "Mine stays. " already in the
@@ -722,6 +765,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 self.hud.restIfStuck(idle: self.session == nil && self.pendingStart == nil && self.writing == 0 && !self.busy
                                      && self.testFile == nil && self.finishingDrafting == nil && self.meeting == nil)
+                self.hud.recoverIfPending()
             }
         }
         RunLoop.main.add(barGuard, forMode: .common)
@@ -940,7 +984,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var dictationQuit = DictationQuit.idle
     private var quitting: Bool { dictationQuit == .waiting }
     private var quitDeadline: Timer?
-    private var hasUnfinishedDictation: Bool { pendingStart != nil || session != nil || writing > 0 }
+    private var hasUnfinishedDictation: Bool { pendingStart != nil || session != nil || writing > 0 || endingBookkeeping.pending }
 
     private func replyIfQuitDone() {
         guard dictationQuit.workChanged(unfinished: hasUnfinishedDictation) else { return }
@@ -1035,8 +1079,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
               !recorder.isCapturing,
               let now = Mics.defaultInput()?.uid, now != recorder.currentUID else { return }
         Log.note("mic: \(reason), moving to \(Mics.defaultInput()?.name ?? now)")
-        recorder.stopEngine()
-        warmMic()
+        guard let format = engine.audioFormat, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
+        recorder.restartWarm(format: format)
     }
 
     private func warmMic() {
@@ -1077,12 +1121,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var uncheckedSendDelivery: Int?
     private var slowTargets = 0, cappedTargets = 0
 
+    /// A press came while the engine was loading, so the bar is saying so until that changes.
+    private var loadingShown = false
+    private func flashNotReady() { hud.flash(engineWord == "ready" ? "Not ready" : "Engine " + engineWord) }
+
     private func begin(at timestamp: TimeInterval) {
         dismissPasteNotice()
         if pendingStart != nil { cancel(reason: .tapTimeout) }
         if meeting != nil { hud.flash("Meeting notes are on", for: 1.5); return }
         guard !busy, session == nil, testFile == nil else { return }
-        guard engine.state == .ready, let format = engine.audioFormat else { hud.flash(engineWord == "ready" ? "Not ready" : "Engine " + engineWord); return }
+        guard engine.state == .ready, let format = engine.audioFormat else {
+            // Right after a login the engine can take minutes. The message stays up until onState reports a change.
+            if engine.state == .checking { loadingShown = true; hud.show(HUD.loadingMessage, level: false) } else { flashNotReady() }
+            return
+        }
+        loadingShown = false  // a press that got through: the "ready" message must not cover its bar
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { hud.flash("Allow the microphone"); return }
         let capture = PendingStart(id: keys.captureID, format: format, stamp: StartTarget.stamp())
         capture.input = keys.trackDraft(since: capture.beganUptime)
@@ -1152,9 +1205,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func recoverPressMic(owner: Int, format: AVAudioFormat) {
-        guard micOwner == owner, meeting == nil, testFile == nil,
-              pendingStart.map({ $0.confirmed && $0.releasedUptime == nil }) ?? (session != nil) else { return }
-        do { try recorder.recoverPressIfEmpty(format: format) }
+        let stillPressed: () -> Bool = { [weak self] in
+            guard let self, self.micOwner == owner, self.meeting == nil, self.testFile == nil else { return false }
+            return self.pendingStart.map { $0.confirmed && $0.releasedUptime == nil } ?? (self.session != nil)
+        }
+        guard stillPressed() else { return }
+        do { try recorder.recoverPressIfEmpty(format: format, stillPressed: stillPressed) }
         catch { Log.note("mic: press reopen failed code \((error as NSError).code)") }
     }
 
@@ -1694,23 +1750,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// The dictation's ending is done: the held Enter goes, after a moment for the app when the words went in.
-    private func finishEnter(gen: Int, wordsIn: Bool, checked: String) {
+    private func finishEnter(gen: Int, wordsIn: Bool, checked: String) -> DispatchTime? {
         // Claim a hardware press even if its main-thread callback is queued behind this ending.
         let lastWriter = writing == 1 && session == nil && pendingStart == nil
         let pending = enterTap.waitingID(disarming: lastWriter)
         if enterWait == nil, lastWriter, gen == lastEndingGen, let pending {
             enterWait = (pending, gen, Insert.returnField())
         }
-        guard let w = enterWait, w.gen == gen, w.id == pending else { return }
+        guard let w = enterWait, w.gen == gen, w.id == pending else { return nil }
         guard wordsIn, w.sameField(), let unchanged = Insert.verifiedReturnTarget(checked) else {
             enterTap.drop(w.id, why: "not every word could be confirmed")
-            return
+            return nil
         }
         // Confirmed just before a deadline: keep the same press through the settle and edit boundary.
         enterTap.waitLonger(w.id)
         enterTap.release(w.id, after: EnterSend.settle, why: "words in") { [weak self] in
             self?.delivery == gen && unchanged()
         }
+        return .now() + EnterSend.settle
     }
 
     /// A held Enter was dropped. Part of the dictation may already be in the box.
@@ -1735,6 +1792,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Insert.forgetLast()
         userTypedInStartBox(sent: true)
         if writing > 0 { hud.writing("") }
+    }
+
+    private func settleEarlyEnterNotice(gen: Int, revision: Int, hasWords: Bool, cancelled: Bool) {
+        // Both a send and a new press can revoke insertion. Only the new press takes over the bar.
+        let ownsBar = session == nil && pendingStart == nil && delivery == gen
+        guard !pasteNotice,
+              WordsLand.settlesEarlyEnter(ownsBar: ownsBar, enterSent: enterRevision != revision, cancelled: cancelled) else { return }
+        if hasWords { keepForPaste(DictationEnding.changedNote) }
+        else { hud.hide() }
     }
 
     private func discard() {
@@ -3498,10 +3564,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { [weak self] in
             defer { liveWordsLease?.end() }
             guard let self else { return }
-            // More audio after the key comes up, for a last syllable still in the air: half a second, or a tenth
-            // when you had already gone quiet (Whisper), which saves most of that wait on every dictation.
-            try? await Task.sleep(for: .milliseconds(s.endedQuiet ? 100 : 500))
+            let tailStarted = ProcessInfo.processInfo.systemUptime
+            await s.waitForReleaseTail()
+            let tailWait = Log.ms(ProcessInfo.processInfo.systemUptime - tailStarted)
             let audio = self.finishMicTail(owner: owner, seconds: micSeconds)
+            Log.note("ending tail wait: ms=\(tailWait)")
             var raw = ""
             let f0 = Date()
             do { raw = try await s.finish() } catch { Log.note("finish failed: \(error.localizedDescription)") }
@@ -3734,38 +3801,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         }
                     }
                     if typedLive > 0 { Log.note("live: \(typedLive) of \(s.written.count) pieces typed while talking") }
+                    newer = self.delivery != gen || self.enterRevision != endingEnterRevision
                     if s.endingLost, !newer, !self.pasteNotice { self.hud.flash("The last few words didn't come through. Say them again.", for: 3.5) }
-                    if !raw.isEmpty, ["whisper", "parakeet", "live"].contains(self.config.engine) {
-                        self.talk.add(s.recorded, words: raw.split(separator: " ").count)
-                        self.talk.save(AppDelegate.talkURL)
-                    }
                     // A press that caught no words (a stray tap, a shortcut) leaves no history entry: 163 of 553 were empty.
-                    if !text.isEmpty {
-                        let entry = Entry(raw: raw, cleaned: cleaned, seconds: seconds, app: app, inserted: deliveryUncertain ? nil : inserted)
+                    let entry: Entry?
+                    if text.isEmpty { entry = nil }
+                    else {
+                        entry = Entry(raw: raw, cleaned: cleaned, seconds: seconds, app: app, inserted: deliveryUncertain ? nil : inserted)
                         self.lastSaid = entry
-                        // How long it's kept is your choice (D-825): nothing at all, the last week, or the newest 2,000.
-                        // The day's numbers are counted whatever is kept (D-837).
-                        Dictations.record(entry, keep: self.config.historyKeep ?? "all", history: self.history, stats: self.stats, engine: engineName)
-                        self.wordSuggestions.observe(text, names: Names(text: Config.loadNames()), enabled: self.config.suggestWords ?? true,
-                                                     keep: self.config.historyKeep ?? "all")
+                        self.pendingLastSaid = entry
                     }
+                    self.settleEarlyEnterNotice(gen: gen, revision: endingEnterRevision, hasWords: entry != nil, cancelled: s.isCancelled)
                     // Pre-roll can still contain words even when this press got no live samples.
                     if inserted, !newer, !text.isEmpty, micSeconds >= 1, audio?.liveFrames == 0 {
                         self.showEmptyDictation(seconds: micSeconds, audio: audio)
                     }
                     // A long talk whose last words didn't come through hasn't every word in (D-1023).
-                    self.finishEnter(gen: gen, wordsIn: inserted && deliveryVerified && !s.endingLost && !newer && !text.isEmpty, checked: text)
+                    let enter = self.finishEnter(gen: gen, wordsIn: inserted && deliveryVerified && !s.endingLost && !newer && !text.isEmpty, checked: text)
                     self.writing -= 1
                     self.refreshEnterArm()
+                    let words = raw.split(separator: " ").count
+                    let learningAudio = words > 0 && ["whisper", "parakeet", "live"].contains(self.config.engine) ? s.recorded : []
+                    let shouldSuggest = !newer && entry != nil && !s.endingLost
+                    let policy = (history: self.config.historyKeep == "none" ? nil : self.historyClearRevision,
+                                  stats: self.statsResetRevision, suggestions: self.config.suggestWords != false)
+                    self.endingBookkeeping.enqueue(after: enter) {
+                        await self.saveEnding(entry, engine: engineName, audio: learningAudio, words: words, policy: policy)
+                        if shouldSuggest, self.delivery == gen { self.scheduleWordSuggestion(gen: gen) }
+                    } onFinished: { self.replyIfQuitDone() }
+                    Log.note("dictation \(Log.int(seconds))s, \(words) words, write \(Log.ms(Date().timeIntervalSince(t0)))ms, engine \(engineMs)ms, key up to done \(Log.ms(Date().timeIntervalSince(releasedAt)))ms, into \(app), inserted \(deliveryUncertain ? "uncertain" : String(inserted))")
                     self.resumeMedia()
-                    Log.note("dictation \(Log.int(seconds))s, \(raw.split(separator: " ").count) words, write \(Log.ms(Date().timeIntervalSince(t0)))ms, engine \(engineMs)ms, key up to done \(Log.ms(Date().timeIntervalSince(releasedAt)))ms, into \(app), inserted \(deliveryUncertain ? "uncertain" : String(inserted))")
-                    self.refreshMenu()
-                    if !newer, !text.isEmpty, !s.endingLost { self.scheduleWordSuggestion(gen: gen) }
-                    self.replyIfQuitDone()
                 }.value
                 if !retryTap { break }
             }
         }
+    }
+
+    private func saveEnding(_ entry: Entry?, engine: String, audio: [Float], words: Int,
+                            policy: (history: Int?, stats: Int, suggestions: Bool)) async {
+        let started = ProcessInfo.processInfo.systemUptime
+        if !audio.isEmpty {
+            let profile = talk
+            let url = Self.talkURL
+            talk = await Task.detached(priority: .utility) {
+                var updated = profile
+                updated.add(audio, words: words)
+                updated.save(url)
+                return updated
+            }.value
+        }
+        if let entry {
+            // An older save cannot restore history or counts the user cleared while it was queued.
+            let keep = policy.history == historyClearRevision ? config.historyKeep ?? "all" : "none"
+            Dictations.record(entry, keep: keep, history: history, stats: stats, engine: engine,
+                              countStats: policy.stats == statsResetRevision)
+            if keep != "none", policy.suggestions, config.suggestWords != false {
+                wordSuggestions.observe(entry.text, names: Names(text: Config.loadNames()), keep: keep, date: entry.date)
+            }
+            if pendingLastSaid == entry { pendingLastSaid = nil }
+        }
+        Log.note("ending bookkeeping: ms=\(Log.ms(ProcessInfo.processInfo.systemUptime - started))")
+        refreshMenu()
     }
 
     // MARK: Menu
@@ -3909,7 +4005,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         m.todayWords = today.words; m.todayWPM = today.wordsPerMinute; m.todaySaved = today.minutesSaved
         m.totalWords = total.words; m.totalSaved = total.minutesSaved
         m.mode = config.mode
-        m.last = (all.last ?? lastSaid).map(\.text)
+        m.last = (pendingLastSaid ?? all.last ?? lastSaid).map(\.text)
         m.canTakeBack = Insert.last != nil
         m.testing = testFile != nil
         m.meetingStarted = meeting?.started
@@ -3933,7 +4029,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Control-Option-V: the last dictation again, at the cursor.
     private func pasteLastNow(triggerKey: CGKeyCode? = nil) {
         dismissPasteNotice()
-        guard session == nil, let e = history.lastSpoken() ?? lastSaid else { hud.flash("Nothing to paste yet"); return }
+        guard session == nil, let e = pendingLastSaid ?? history.lastSpoken() ?? lastSaid else { hud.flash("Nothing to paste yet"); return }
         stopWaiting()
         deliveries.supersede()  // a dictation still being written won't start its own wait after this
         let gen = delivery
@@ -4047,7 +4143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func showLast() {
-        guard let e = history.lastSpoken() ?? lastSaid else { return }
+        guard let e = pendingLastSaid ?? history.lastSpoken() ?? lastSaid else { return }
         let a = NSAlert()
         a.messageText = "Last dictation"
         a.informativeText = (e.cleaned.map { "Rewrite:\n\($0)\n\nRaw:\n" } ?? "") + e.raw
@@ -4538,7 +4634,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 var c = Config.load(); c.historyKeep = k; c.save(); self.config.historyKeep = k; self.syncSettings()
                 self.history.apply(keep: k)
-                if k == "none" { self.wordSuggestions.clear(); self.suggestionWork?.cancel(); self.hud.hideSuggestion() }
+                if k == "none" {
+                    self.historyClearRevision += 1
+                    self.wordSuggestions.clear(); self.suggestionWork?.cancel(); self.hud.hideSuggestion()
+                }
                 Log.note("history: keep \(k)")
                 self.refreshMenu()
             }
@@ -4553,6 +4652,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let m = StatsModel(typing: config.typingSpeed) { [weak self] in self?.stats.days ?? [] }
             m.onReset = { [weak self] in
                 let ok = self?.stats.reset() ?? false
+                if ok { self?.statsResetRevision += 1 }
                 Log.note(ok ? "stats: reset" : "stats: reset failed, stats.json couldn't be written")
                 self?.refreshMenu()
             }
@@ -4590,24 +4690,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hud.keepBarOnScreen = saved.keepBarOnScreen ?? false
     }
 
+    func makeSettingsModel() -> SettingsModel {
+        return SettingsModel(config: config, engine: engine) { [weak self] c in
+            guard let self else { return }
+            let engineChanged = c.engine != self.config.engine || c.locale != self.config.locale || c.draftMode != self.config.draftMode || c.fasterFinish != self.config.fasterFinish || c.riskMarks != self.config.riskMarks
+            let micChanged = c.inputDevice != self.config.inputDevice
+            if c.historyKeep == "none", self.config.historyKeep != "none" { self.historyClearRevision += 1 }
+            self.config = c
+            self.hud.keepBarOnScreen = c.keepBarOnScreen ?? false
+            if c.historyKeep == "none" { self.wordSuggestions.clear() }
+            if c.suggestWords == false || c.historyKeep == "none" { self.suggestionWork?.cancel(); self.hud.hideSuggestion() }
+            Self.applyAppearance(c)
+            if micChanged { self.recorder.deviceUID = c.inputDevice; self.warmMic() }
+            self.keys.keys = HoldKey.keys(for: c.talkKeyChoice); self.enterTap.setTalkKeys(self.keys.keys.map(\.code)); self.keys.doubleTap = c.doubleTap ?? true
+            if engineChanged { self.engine.startPreparation(c) }
+            self.updateSwapKey()
+            self.refreshMenu()
+        }
+    }
+
     @objc private func openSettings() {
         syncSettings()
         if settings == nil {
             config = Config.load()  // the saved file as it is now, with any change made in the first window
-            let model = SettingsModel(config: config, engine: engine) { [weak self] c in
-                guard let self else { return }
-                let engineChanged = c.engine != self.config.engine || c.locale != self.config.locale || c.draftMode != self.config.draftMode || c.fasterFinish != self.config.fasterFinish || c.riskMarks != self.config.riskMarks
-                let micChanged = c.inputDevice != self.config.inputDevice
-                self.config = c
-                if c.historyKeep == "none" { self.wordSuggestions.clear() }
-                if c.suggestWords == false || c.historyKeep == "none" { self.suggestionWork?.cancel(); self.hud.hideSuggestion() }
-                Self.applyAppearance(c)
-                if micChanged { self.recorder.deviceUID = c.inputDevice; self.warmMic() }
-                self.keys.keys = HoldKey.keys(for: c.talkKeyChoice); self.enterTap.setTalkKeys(self.keys.keys.map(\.code)); self.keys.doubleTap = c.doubleTap ?? true
-                if engineChanged { self.engine.startPreparation(c) }
-                self.updateSwapKey()
-                self.refreshMenu()
-            }
+            let model = makeSettingsModel()
             model.recordTest = { [weak self] in self?.toggleTestRecording() }
             model.back = { [weak self] in DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { self?.togglePanel() } }
             model.showHistory = { [weak self] in self?.openHistory() }
@@ -4657,7 +4763,7 @@ if let i = CommandLine.arguments.firstIndex(of: "--talking-bar-shots") {
 
 MainActor.assumeIsolated {
     let app = NSApplication.shared
-    let delegate = AppDelegate()
+    let delegate = AppDelegate(hud: HUD())
     app.delegate = delegate
     app.setActivationPolicy(.accessory)
     app.run()

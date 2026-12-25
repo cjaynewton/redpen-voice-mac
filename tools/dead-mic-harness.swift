@@ -1,4 +1,5 @@
 import AVFoundation
+import AppKit
 import CoreMedia
 import CoreGraphics
 import Darwin
@@ -12,11 +13,12 @@ func check(_ condition: @autoclosure () -> Bool, _ message: String) throws {
 }
 
 final class FakeSession: AVCaptureSession, @unchecked Sendable {
+    private let stateLock = NSLock()
     private var active = false
     var didStart: (() -> Void)?
-    override var isRunning: Bool { active }
-    override func startRunning() { active = true; didStart?() }
-    override func stopRunning() { active = false }
+    override var isRunning: Bool { stateLock.withLock { active } }
+    override func startRunning() { stateLock.withLock { active = true }; didStart?() }
+    override func stopRunning() { stateLock.withLock { active = false } }
 }
 
 final class TestAudio {
@@ -89,30 +91,43 @@ let noAudio = "Mic didn't hear you. Try again."
 let quietAudio = "No sound from Fake"
 
 final class Fixture {
-    private(set) var captures: [Recorder.Capture] = []
-    var now = 10.0
+    private let lock = NSLock()
+    private var sessions: [Recorder.Capture] = []
+    var captures: [Recorder.Capture] { lock.withLock { sessions } }
+    private var time = 10.0
+    var now: TimeInterval {
+        get { lock.withLock { time } }
+        set { lock.withLock { time = newValue } }
+    }
+    let workspace = NotificationCenter()
+    var actualUID: ((String) -> String)?
     var finishStart: ((Int) -> Void)?
+    var failOpen: (() -> Bool)?
     lazy var app = AppPath(now: { [unowned self] in now }) { [unowned self] in
-        Recorder(makeCapture: { [unowned self] _, uid in
+        Recorder(makeCapture: { [weak self] _, uid in
+            guard let self else { throw CheckFailure(description: "fixture ended before mic open") }
+            if failOpen?() == true { throw CheckFailure(description: "synthetic mic open failed") }
             let session = FakeSession()
             let index = captures.count
             session.didStart = { [weak self] in self?.finishStart?(index) }
             let capture = Recorder.Capture(session: session, output: AVCaptureAudioDataOutput(),
-                                           name: "Fake", uid: uid, channels: 1)
-            captures.append(capture)
+                                           name: "Fake", uid: actualUID?(uid) ?? uid, channels: channelCount)
+            lock.withLock { self.sessions.append(capture) }
             return capture
-        }, uptime: { [unowned self] in now })
+        }, uptime: { [weak self] in self?.now ?? 0 }, workspaceNotifications: { [workspace] in workspace })
     }
     var recorder: Recorder { app.recorder }
     var count: Int { captures.count }
 
+    var channelCount = 1
     func start() throws { try recorder.start(format: format) }
     func sample(_ level: Float = 0, from index: Int? = nil, capturedAt: TimeInterval? = nil) {
+        let captures = self.captures
         guard !captures.isEmpty else { return }
         let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 179)!
         buffer.frameLength = 179
         for sample in 0..<179 { buffer.floatChannelData![0][sample] = level }
-        recorder.receive(buffer, from: captures[index ?? (count - 1)].output, capturedAt: capturedAt ?? now)
+        recorder.receive(buffer, from: captures[index ?? (captures.count - 1)].output, capturedAt: capturedAt ?? now)
     }
     func error(from index: Int, name: Notification.Name = AVCaptureSession.runtimeErrorNotification) {
         let error = NSError(domain: AVFoundationErrorDomain, code: -11800,
@@ -121,10 +136,20 @@ final class Fixture {
                                         userInfo: name == AVCaptureSession.runtimeErrorNotification
                                             ? [AVCaptureSessionErrorKey: error] : nil)
     }
+
+    func wake() { workspace.post(name: NSWorkspace.didWakeNotification, object: nil) }
 }
 
 func turns(_ seconds: Double = 0.05) {
     RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+}
+
+func awaitCondition(_ message: String, _ condition: () -> Bool) throws {
+    let deadline = ProcessInfo.processInfo.systemUptime + 3
+    while !condition() {
+        try check(ProcessInfo.processInfo.systemUptime < deadline, message)
+        turns(0.005)
+    }
 }
 
 func press() throws {
@@ -288,10 +313,283 @@ func runtimeRearmed() throws {
 func interrupt() throws {
     let f = Fixture()
     try f.start()
+    f.sample(0.125)
+    f.error(from: 0, name: AVCaptureSession.wasInterruptedNotification)
+    turns(Recorder.bufferGrace + 0.1)
+    try check(f.count == 1, "recorder reopened during an interruption")
+    f.now += 2
+    f.error(from: 0, name: AVCaptureSession.interruptionEndedNotification)
+    f.now += 0.1
     f.error(from: 0, name: AVCaptureSession.wasInterruptedNotification)
     turns()
-    try check(f.count == 2, "macOS interruption did not trigger recovery")
-    print("macOS interruption retried once")
+    f.now += Recorder.bufferGrace + 0.1
+    turns(Recorder.bufferGrace + 0.1)
+    try check(f.count == 1, "an old interruption end restarted the mic during a newer interruption")
+    f.error(from: 0, name: AVCaptureSession.interruptionEndedNotification)
+    turns()
+    f.now += Recorder.bufferGrace + 0.1
+    try awaitCondition("ended interruption did not recover") { f.count == 2 && f.recorder.isRunning }
+    let talk = f.app.down(format: format)
+    f.sample(0.25, from: 0)
+    f.sample(0.5)
+    try check(talk.audio.markers == [0.5], "interrupted stream leaked audio into the recovered press")
+    print("waited for interruption end, reopened once and rejected retired audio")
+}
+
+func healthyWake() throws {
+    let f = Fixture()
+    try f.start()
+    f.sample(0.125)
+    let old = f.now
+    f.now += 20
+    f.wake()
+    turns()
+    f.sample(0.25, capturedAt: old)
+    f.now += 0.8
+    f.sample(0.5)
+    f.now += 0.6
+    turns(Recorder.bufferGrace + 0.08)
+    let talk = f.app.down(format: format)
+    try check(f.count == 1 && talk.audio.markers == [0.5], "wake restarted a recovered mic or replayed pre-wake packets")
+    print("wake kept the healthy session and only the fresh pre-roll")
+}
+
+func wakeDuringDictation() throws {
+    let f = Fixture()
+    try f.start()
+    f.sample(0.125)
+    let talk = f.app.down(format: format)
+    f.sample(0.25)
+    f.now += 20
+    f.wake()
+    turns()
+    f.now += Recorder.bufferGrace + 0.1
+    turns(Recorder.bufferGrace + 0.08)
+    try check(f.count == 1 && talk.audio.markers == [0.125, 0.25], "wake interrupted the active dictation")
+    _ = f.app.finish(owner: 1, seconds: 0.8)
+    try awaitCondition("wake did not recover once the recording released") { f.count == 2 && f.recorder.isRunning }
+    print("wake waited through an active dictation, then warmed once on release")
+}
+
+func wakeWhileOpening() throws {
+    let f = Fixture()
+    let releaseStart = DispatchSemaphore(value: 0)
+    let worker = CallbackCount()
+    defer { releaseStart.signal() }
+    try f.start()
+    f.sample(0.125)
+    let old = f.now
+    f.finishStart = { [weak f] index in
+        guard index == 1 else { return }
+        _ = worker.add()
+        _ = releaseStart.wait(timeout: .now() + 4)
+        _ = worker.add()
+        f?.sample(0.5, from: index)
+    }
+    f.now += 20
+    f.wake()
+    turns()
+    f.now += Recorder.bufferGrace + 0.1
+    try awaitCondition("wake replacement did not start in the background") { worker.value >= 1 }
+    let talk = f.app.down(format: format)
+    try check(worker.value == 1 && f.count == 2 && talk.preRoll == 0 && !f.captures[0].session.isRunning,
+              "press blocked on wake recovery, replayed stale pre-roll or opened in parallel")
+    f.sample(0.25, from: 0, capturedAt: old)
+    releaseStart.signal()
+    try awaitCondition("press did not receive the opening packet") { f.recorder.isRunning && talk.audio.markers == [0.5] }
+    turns(Recorder.bufferGrace + 0.08)
+    try check(f.count == 2 && talk.audio.markers == [0.5], "handoff lost the first packet or restarted again")
+    f.finishStart = nil
+    print("a press attached while wake start was blocked and received the first replacement packet")
+}
+
+func selectedReconnect() throws {
+    let f = Fixture()
+    f.recorder.deviceUID = "selected"
+    f.actualUID = { [weak f] in f?.count == 0 ? "fallback" : $0 }
+    try f.start()
+    f.sample(0.125)
+    f.recorder.inputConnectionChanged(uid: "unrelated", connected: true, at: f.now)
+    f.now += 2
+    turns(Recorder.bufferGrace + 0.08)
+    try check(f.captures.map(\.uid) == ["fallback"], "unrelated hardware disrupted the fallback")
+
+    f.recorder.inputConnectionChanged(uid: "selected", connected: true, at: f.now)
+    let talk = f.app.down(format: format)
+    try check(talk.preRoll == 179 && f.count == 1, "reconnect discarded the usable fallback's immediate pre-roll")
+    f.sample(0.25)
+    f.now += Recorder.bufferGrace + 0.1
+    turns(Recorder.bufferGrace + 0.08)
+    try check(f.count == 1 && talk.audio.markers == [0.125, 0.25], "reconnect restarted the mic mid-press")
+    _ = f.app.finish(owner: 1, seconds: 0.8)
+    try awaitCondition("reconnect did not restore selected input") { f.recorder.currentUID == "selected" && f.recorder.isRunning }
+    try check(f.captures.map(\.uid) == ["fallback", "selected"] && !f.captures[0].session.isRunning,
+              "reconnect picked the wrong device or left the fallback open")
+    print("reconnect deferred through dictation and restored the explicitly selected UID once idle")
+}
+
+func wakeAfterFailedOpen() throws {
+    let f = Fixture()
+    f.failOpen = { true }
+    do {
+        try f.start()
+        throw CheckFailure(description: "expected the initial synthetic open to fail")
+    } catch let error as CheckFailure where error.description == "synthetic mic open failed" {}
+    f.failOpen = nil
+    f.wake()
+    turns()
+    f.now += Recorder.bufferGrace + 0.1
+    try awaitCondition("wake could not recover an idle recorder with no session") { f.count == 1 && f.recorder.isRunning }
+    f.sample(0.5)
+    let talk = f.app.down(format: format)
+    try check(talk.audio.markers == [0.5], "recovered recorder did not keep its fresh pre-roll")
+    print("wake warmed a mic after an initial open failure")
+}
+
+func failedWarmHandoff() throws {
+    for released in [false, true] {
+        let f = Fixture()
+        try f.start()
+        f.sample(0.125)
+        let attempt = CallbackCount()
+        let guardCalls = CallbackCount()
+        let releaseOpen = DispatchSemaphore(value: 0)
+        defer { releaseOpen.signal() }
+        f.failOpen = {
+            guard attempt.add() == 1 else { return false }
+            _ = releaseOpen.wait(timeout: .now() + 4)
+            return true
+        }
+        f.error(from: 0)
+        try awaitCondition("warm retry never reached the blocked open") { attempt.value == 1 }
+        let talk = f.app.down(format: format, targetReady: false)
+        try f.recorder.recoverPressIfEmpty(format: format, stillPressed: {
+            _ = guardCalls.add()
+            return talk.releasedUptime == nil
+        })
+        if released { f.app.end(at: f.now + 0.2) }
+        releaseOpen.signal()
+        try awaitCondition("press guard was never checked after warm recovery") { guardCalls.value == 1 }
+        if released {
+            try check(attempt.value == 1 && f.count == 1, "released press queued a hardware reopen")
+        } else {
+            try check(attempt.value == 2 && f.count == 2 && f.recorder.isRunning, "active press could not recover the failed warm open")
+            f.sample(0.5)
+            try check(talk.audio.markers == [0.5], "active press did not receive the first recovered packet")
+        }
+    }
+    print("a failed warm open retried an eligible press once and ignored a released press")
+}
+
+func inputMoves() throws {
+    for selected in [false, true] {
+        let f = Fixture()
+        f.channelCount = 2
+        f.recorder.deviceUID = selected ? "receiver" : ""
+        f.actualUID = { [weak f] _ in f?.count == 1 ? "other" : "receiver" }
+        try f.start()
+        f.sample(0.125)
+        f.now += 0.1
+        if selected {
+            f.recorder.inputConnectionChanged(uid: "receiver", connected: false, at: f.now)
+            f.now += Recorder.bufferGrace + 0.1
+        } else {
+            f.recorder.restartWarm(format: format)
+        }
+        try awaitCondition("did not move to second input") { f.recorder.currentUID == "other" && f.recorder.isRunning }
+        f.sample(0.25)
+        f.now += 10
+        if selected {
+            f.recorder.inputConnectionChanged(uid: "receiver", connected: true, at: f.now)
+            f.now += Recorder.bufferGrace + 0.1
+        } else {
+            f.recorder.restartWarm(format: format)
+        }
+        try awaitCondition("receiver did not return") { f.recorder.currentUID == "receiver" && f.recorder.isRunning }
+        f.sample(0.125, from: 0)
+        f.sample(0.25, from: 1)
+        let talk = f.app.down(format: format)
+        try copyChannel(count: 2, voice: selected ? 1 : 0, recovered: f)
+        try check(f.count == 3 && talk.audio.markers == [-0.5], "retired input leaked or new input lost")
+        _ = f.app.finish(owner: 1, seconds: 0.8)
+    }
+}
+
+func replayRecordings(_ folder: String) throws {
+    for i in 0..<24 {
+        let url = URL(fileURLWithPath: folder).appendingPathComponent(String(format: "%04d.wav", i))
+        let file = try AVAudioFile(forReading: url)
+        try check(file.processingFormat == format && file.length > 9600, "expected mono 16 kHz speech")
+        let f = Fixture()
+        try f.start()
+        var expected = [Float](), received = [Float]()
+        while file.framePosition < file.length {
+            if file.framePosition == 9600 {
+                f.recorder.begin(at: f.now, onBuffer: { b in
+                    received.append(contentsOf: UnsafeBufferPointer(start: b.floatChannelData![0], count: Int(b.frameLength)))
+                }, onLevel: { _ in })
+            }
+            let b = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 320)!
+            try file.read(into: b)
+            try check(b.frameLength > 0, "unexpected EOF")
+            expected.append(contentsOf: UnsafeBufferPointer(start: b.floatChannelData![0], count: Int(b.frameLength)))
+            f.recorder.receive(b, from: f.captures[0].output, capturedAt: f.now)
+            f.now += Double(b.frameLength) / 16000
+        }
+        let result = f.recorder.end()
+        try check(Int(result.frames) == expected.count && received == expected, "recorded speech changed")
+        print("clip", i, "identical samples", received.count)
+    }
+}
+
+func copiedChannels() throws {
+    for (count, voice) in [(4, 1), (2, 0), (2, 1)] {
+        try copyChannel(count: count, voice: voice)
+    }
+}
+
+func copyChannel(count: Int, voice: Int, recovered: Fixture? = nil) throws {
+    guard let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | UInt32(count)) else {
+        throw CheckFailure(description: "could not make channel layout")
+    }
+    for commonFormat in [AVAudioCommonFormat.pcmFormatFloat32, .pcmFormatInt16] {
+        let channels = AVAudioFormat(commonFormat: commonFormat, sampleRate: 16_000, interleaved: false, channelLayout: layout)
+        let mono = AVAudioFormat(commonFormat: commonFormat, sampleRate: 16_000, channels: 1, interleaved: false)!
+        let input = AVAudioPCMBuffer(pcmFormat: channels, frameCapacity: 4)!
+        input.frameLength = 4
+        for channel in 0..<count {
+            let value: Float = channel == voice ? -0.5 : (channel < 2 ? 0.01 : 0.875)
+            for frame in 0..<4 {
+                input.floatChannelData?[channel][frame] = value
+                input.int16ChannelData?[channel][frame] = Int16(value * 32_768)
+            }
+        }
+        var sample: CMSampleBuffer?
+        var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 16_000), presentationTimeStamp: .zero, decodeTimeStamp: .invalid)
+        let made = CMSampleBufferCreate(allocator: nil, dataBuffer: nil, dataReady: false, makeDataReadyCallback: nil,
+                                        refcon: nil, formatDescription: channels.formatDescription, sampleCount: 4,
+                                        sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleSizeEntryCount: 0,
+                                        sampleSizeArray: nil, sampleBufferOut: &sample)
+        guard made == noErr, let sample else { throw CheckFailure(description: "could not make multichannel sample") }
+        let attached = CMSampleBufferSetDataBufferFromAudioBufferList(sample, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil,
+                                                                     flags: 0, bufferList: input.audioBufferList)
+        try check(attached == noErr && CMSampleBufferSetDataReady(sample) == noErr, "could not attach synthetic PCM")
+        guard let (copied, picked) = Recorder.pcm(sample, format: mono, channels: count) else {
+            throw CheckFailure(description: "could not copy the selected channel")
+        }
+        if let recovered, commonFormat == .pcmFormatFloat32 {
+            let current = recovered.captures.last!
+            try check(current.channels == count, "wrong recovered channel count")
+            recovered.recorder.receive(copied, channel: picked, from: current.output, capturedAt: recovered.now)
+        }
+        try check(copied.frameLength == 4 && picked == voice && Recorder.peak(copied) == 0.5,
+                  "copy picked loopback or changed sample levels")
+        for frame in 0..<4 {
+            let value = copied.floatChannelData?[0][frame] ?? Float(copied.int16ChannelData![0][frame]) / 32_768
+            try check(value == -0.5, "copied channel changed sample order or value")
+        }
+    }
+    print("Float32 and Int16 PCM kept the louder mic channel and ignored playback channels")
 }
 
 func guarded(_ mode: String) throws {
@@ -340,6 +638,7 @@ func emptyRelease(short: Bool, preRoll: Bool = false) throws {
     try check(audio?.liveFrames == 0 && audio?.frames == (preRoll ? 9_487 : 0), "fixture did not isolate pre-roll from live frames")
     try check(f.app.hud.flashes == (short ? [quietAudio] : [noAudio]), short ? "0.99 s short press lacked the quiet-input message" : "one-second empty press did not warn")
     let opens = short ? 1 : 2
+    if !short { try awaitCondition("release retry never completed") { f.count == opens && f.recorder.isRunning } }
     try check(f.count == opens && f.recorder.isRunning && f.captures[0].session.isRunning == short,
               short ? "0.99 s short press restarted" : "empty release failed to retire the old stream and warm a replacement")
     if !short {
@@ -347,6 +646,7 @@ func emptyRelease(short: Bool, preRoll: Bool = false) throws {
         try check(f.count == 2, "empty release recovery looped")
         _ = f.app.down(format: format)
         let exhausted = f.app.finish(owner: 2, seconds: 1)
+        try awaitCondition("spent stream never stopped") { !f.captures[1].session.isRunning }
         try check(exhausted?.liveFrames == 0 && !f.recorder.isRunning && f.count == 2,
                   "unproductive replacement did not stop when its budget was spent")
         _ = f.app.down(format: format)
@@ -395,8 +695,10 @@ func stoppedMic() throws -> Fixture {
     try f.start()
     _ = f.app.down(format: format)
     _ = f.app.finish(owner: 1, seconds: 1)
+    try awaitCondition("first empty release did not reopen") { f.count == 2 && f.recorder.isRunning }
     _ = f.app.down(format: format)
     _ = f.app.finish(owner: 2, seconds: 1)
+    try awaitCondition("second empty release did not stop") { !f.captures[1].session.isRunning }
     try check(!f.recorder.isRunning && !f.recorder.inputName.isEmpty, "could not reproduce stopped mic with retained device name")
     return f
 }
@@ -517,6 +819,7 @@ func pressOpenLimit() throws {
     turns(Recorder.bufferGrace + 0.08)
     try check(f.count == 2, "cold press did not get its one replacement")
     let audio = f.app.finish(owner: 1, seconds: 2)
+    try awaitCondition("exhausted press left its session running") { !f.captures[1].session.isRunning }
     try check(audio?.liveFrames == 0 && audio?.frames == 179 && f.count == 2 && !f.recorder.isRunning,
               "empty release opened a third session for the same press")
     print("cold open plus handover exhausts the press even when the replacement emitted old audio")
@@ -719,6 +1022,10 @@ enum Checks {
             ("dictation-guard", { try guarded("dictation-guard") }),
             ("pending-guard", { try guarded("pending-guard") }),
             ("startup-watchdog", watchdog), ("interruption", interrupt),
+            ("input-moves", inputMoves), ("healthy-wake", healthyWake), ("wake-during-dictation", wakeDuringDictation),
+            ("press-during-wake", wakeWhileOpening), ("selected-reconnect", selectedReconnect),
+            ("wake-after-failed-open", wakeAfterFailedOpen),
+            ("failed-warm-handoff", failedWarmHandoff), ("copied-channels", copiedChannels),
             ("release-stop", { try emptyRelease(short: false) }),
             ("release-warning", { try emptyRelease(short: false) }),
             ("release-meeting", releaseDuringMeeting),
@@ -744,6 +1051,10 @@ enum Checks {
             ("short-silence", shortSilence),
         ]
         do {
+            if mode == "replay", let folder = ProcessInfo.processInfo.environment["MIC_REPLAY"] {
+                try replayRecordings(folder)
+                return
+            }
             if mode == "live" { try live(); return }
             let selected = all.filter { mode == "green" || mode == $0.0 }
             try check(!selected.isEmpty, "unknown test mode")

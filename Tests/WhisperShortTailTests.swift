@@ -47,7 +47,7 @@ final class WhisperShortTailTests: XCTestCase {
         let head = [Float](repeating: 0.3, count: 21 * Chunker.rate + 480)
         let cut = try XCTUnwrap(chunker.cut(head, from: 0))
         let tail = [Float](repeating: 0.2, count: tailCount - (head.count - cut))
-        XCTAssertGreaterThan(FastFinish.speechSeconds(head + tail), FastFinish.limit)
+        XCTAssertGreaterThan(FastFinish.speechSeconds(head + tail), 20)
         whisper.replies = { audio, _ in audio.count == cut ? "First piece." : "Last words." }
 
         let checked = expectation(description: "Whisper wrote the first piece")

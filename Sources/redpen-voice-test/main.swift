@@ -958,6 +958,13 @@ check("silence.thanks.quiet", Silence.clean("Thank you.", peak: 0.035) == "")
 check("silence.thanks.said", Silence.clean("Thank you.", peak: 0.4) == "Thank you.")
 check("silence.mixed", Silence.clean("Send it today *cough* please.", peak: 0.5) == "Send it today please.", Silence.clean("Send it today *cough* please.", peak: 0.5))
 check("silence.sentence", Silence.clean("Thank you for the notes.", peak: 0.03) == "Thank you for the notes.")
+// D-2840: Whisper's subtitle dash, at the start and after a sentence, never reaches the box as a bullet.
+check("dash.lead", Silence.clean("- Almost done, should I bring the blue folder?", peak: 0.5) == "Almost done, should I bring the blue folder?", Silence.clean("- Almost done, should I bring the blue folder?", peak: 0.5))
+check("dash.afterSentence", Silence.clean("by a bow, Mike? - Yes, go ahead. - No, I always find", peak: 0.5) == "by a bow, Mike? Yes, go ahead. No, I always find", Silence.clean("by a bow, Mike? - Yes, go ahead. - No, I always find", peak: 0.5))
+check("dash.enDash", Silence.speakerDashes("\u{2013} So you also") == "So you also")
+check("dash.keptInside", Silence.clean("a well-known spot, 5 - 3 is two, and -5 degrees", peak: 0.5) == "a well-known spot, 5 - 3 is two, and -5 degrees")
+check("dash.keptAfterComma", Silence.clean("one thing, - the other", peak: 0.5) == "one thing, - the other")
+check("dash.alone", Silence.clean("-", peak: 0.5) == "")
 
 // Fillers: only sounds come out, every real word stays.
 check("fillers.commas", Fillers.strip("So, um, I think we, we should ship it Friday.") == "So, I think we, we should ship it Friday.", Fillers.strip("So, um, I think we, we should ship it Friday."))
@@ -3344,14 +3351,15 @@ do {
     check("draftSafety.unresolvedStillRefused", sample.failure(since: 1) == .hardwareKey)
 }
 
-// Short finishing uses the whole speech span, including internal pauses and partial frames.
-for (seconds, expected) in [(0.0, false), (0.01, true), (19.999, true), (20.0, true), (20.001, false), (60.0, false)] {
-    check("fastFinish.boundary.\(seconds)", FastFinish.usesFast(enabled: true, available: true, speechSeconds: seconds) == expected)
-    check("fastFinish.off.\(seconds)", !FastFinish.usesFast(enabled: false, available: true, speechSeconds: seconds))
-    check("fastFinish.missingEngine.\(seconds)", !FastFinish.usesFast(enabled: true, available: false, speechSeconds: seconds))
+// The limit is measured at the unchecked PCM boundary, independent of the total speech span.
+for (samples, expected) in [(0, false), (1, true), (127_999, true), (128_000, true), (128_001, false), (320_000, false)] {
+    check("fastFinish.boundary.\(samples)", FastFinish.usesFast(enabled: true, available: true, uncheckedSamples: samples, speechSeconds: 24) == expected)
 }
-check("fastFinish.nan", !FastFinish.usesFast(enabled: true, available: true, speechSeconds: .nan))
-check("fastFinish.infinity", !FastFinish.usesFast(enabled: true, available: true, speechSeconds: .infinity))
+check("fastFinish.off", !FastFinish.usesFast(enabled: false, available: true, uncheckedSamples: 16_000, speechSeconds: 24))
+check("fastFinish.missingEngine", !FastFinish.usesFast(enabled: true, available: false, uncheckedSamples: 16_000, speechSeconds: 24))
+check("fastFinish.zeroSpeech", !FastFinish.usesFast(enabled: true, available: true, uncheckedSamples: 16_000, speechSeconds: 0))
+check("fastFinish.nan", !FastFinish.usesFast(enabled: true, available: true, uncheckedSamples: 16_000, speechSeconds: .nan))
+check("fastFinish.infinity", !FastFinish.usesFast(enabled: true, available: true, uncheckedSamples: 16_000, speechSeconds: .infinity))
 check("fastFinish.noAudio", FastFinish.speechSeconds([]) == 0)
 check("fastFinish.silence", FastFinish.speechSeconds([Float](repeating: 0, count: 16000)) == 0)
 let activeFast = [Float](repeating: 0.1, count: 20 * 16000)
